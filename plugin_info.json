@@ -1,0 +1,11 @@
+{
+  "name": "Scene Studio",
+  "author": "local",
+  "version": "0.1.0",
+  "description": "Scene splitting, per-scene analysis (characters, language), subtitles and Russian translation. Scene replacement, voice and lip-sync come in later steps.",
+  "type": [
+    "app"
+  ],
+  "date": "2026-12-05",
+  "wan2gp_version": ""
+}
