@@ -17,10 +17,10 @@ def main(folder):
     final=m.data['assembled']
     digest=p.file_digest(final)
     ids=[s['id'] for s in m.data['scenes'] if s.get('dub_audio')]
-    class NoGeneration:
-        def submit_task(self,*args,**kwargs):raise AssertionError('Unchanged voice must not generate again')
+    def no_generation(*_):raise AssertionError('Unchanged voice must not generate again')
+    p.speak=no_generation
     started=time.monotonic()
-    p.stage_voice(m,NoGeneration(),ids,print)
+    p.stage_voice(m,ids,print)
     assert m.data['assembled']==final
     assert p.file_digest(final)==digest
     voice_seconds=round(time.monotonic()-started,2)

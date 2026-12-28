@@ -74,7 +74,7 @@ def main():
     if args.stage in ('all','voice'):
         from shared.api import WanGPSession
         session=WanGPSession(root=p.WGP_ROOT,output_dir=folder/'generated')
-        try:stage('voice',lambda:p.stage_voice(m,session,ids,log))
+        try:stage('voice',lambda:p.stage_voice(m,ids,log))
         finally:session.close()
         p.stage_assemble(m,log)
         shutil.copyfile(m.data['assembled'],folder/'dub_without_lipsync.mp4')

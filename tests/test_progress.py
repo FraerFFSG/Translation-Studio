@@ -178,7 +178,7 @@ class NextStepTests(unittest.TestCase):
 
     def test_task_survives_a_closed_page_unless_it_needs_the_queue(self):
         import threading,time
-        for kind,survives in (('translate',True),('tts',False)):
+        for kind,survives in (('translate',True),('tts',True),('motion',False)):
             app=ui.SceneStudioPlugin();gate=threading.Event();self.m.save()
             def work(log):
                 log.stage(kind)

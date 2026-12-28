@@ -294,13 +294,14 @@ def usable_translation(value):
 
 
 def line_genders(manifest, scene, cache):
-    """Who speaks each line, from the pitch of its voice sample: Russian verbs depend on it."""
+    """Who speaks each line, from the name of the voice or its pitch: Russian verbs depend on it."""
     from .acceleration import voice_gender
+    from .grammar import kind_of_name
     voices, result = available_voices(manifest), []
     tags = {'ж': 'ж', 'м': 'м', 'д': ''}  # a child's voice does not tell a boy from a girl
     for segment in scene['segments']:
         key = segment.get('voice_override') or (f'MANUAL_S{scene["id"]:02d}' if scene.get('voice_sample') else segment.get('speaker'))
-        known = voices.get(key, {}).get('kind')
+        known = kind_of_name(voices.get(key, {}).get('name')) or voices.get(key, {}).get('kind')
         if known in tags:
             result.append(tags[known])
             continue
@@ -618,10 +619,9 @@ def speech_plan(manifest,scene,index,text):
     target=round(max(duration,min(duration+1.5,min(scene['end'],next_start-.04)-segment['start'])),3)
     revision=segment.get('tts_revision',0)
     def signature(values):return hashlib.sha256(json.dumps(values,ensure_ascii=False).encode()).hexdigest()
-    raw_signature=signature([actual_text,voice_hash,'zonos3_mini-ru-v1',revision])
+    raw_signature=signature([actual_text,voice_hash,SPEECH_ENGINE,revision])
     return dict(sample=sample,text=actual_text,target=target,revision=revision,
                 raw_signature=raw_signature,signature=signature([raw_signature,target,'natural-fit-v2']),
-                legacy_signature=signature([actual_text,voice_hash,duration,'zonos3_mini-ru-v1']),
                 key=f'{segment["start"]:.3f}:{segment["end"]:.3f}')
 
 
@@ -639,27 +639,14 @@ def pending_lines(manifest,scene_ids):
                 continue
             entry=cached.get(plan['key'],{})
             raw=manifest.folder/'dub'/f'raw_{plan["raw_signature"][:20]}.wav'
-            ready=(entry.get('signature')==plan['signature'] and Path(entry.get('fitted','missing')).is_file()) or raw.is_file() or (
-                entry.get('raw_signature')==plan['raw_signature'] and Path(entry.get('raw','missing')).is_file())
+            ready=(entry.get('signature')==plan['signature'] and Path(entry.get('fitted','missing')).is_file()) or raw.is_file()
             count+=not ready
         result[scene['id']]=count
     return result
 
 
-def speech_settings(plan,rate='auto'):
-    # The limit only guards against a runaway take: a tight one cuts the end of long Russian lines.
-    return {
-        "model_type": "zonos3_mini",
-        "prompt": plan['text'],
-        "audio_prompt_type": "A" if plan['sample'] else "",
-        **({"audio_guide": str(plan['sample'])} if plan['sample'] else {}),
-        "custom_settings": {"language": "ru", **({"speaking_rate": rate} if rate!='auto' else {})},
-        "duration_seconds": round(max(15.0, 3 * plan['target'], len(plan['text'])/7),2),
-        "num_inference_steps": 1,
-    }
-
-
 MAX_TEMPO = 1.3
+SPEECH_ENGINE = 'omnivoice-ru-v1'  # another synthesizer makes all lines be spoken again
 
 
 def fast_take(raw):
@@ -676,23 +663,21 @@ def best_take(raw):
     return path,length
 
 
-def retake_long_lines(session,scene,lines,dub,log):
-    """A line much longer than its slot sounds rushed when only compressed: ask the model to speak faster. Silent takes are redone."""
-    jobs={}
-    for segment,plan,raw,fitted,j in lines:
-        if fitted is not None or fast_take(raw).is_file():continue
-        length=ff.speech_length(raw)
-        ratio=length/plan['target']
-        if length>0 and ratio<=MAX_TEMPO:continue
-        rate='auto' if length<=0 else 'very_fast' if ratio>1.8 else 'fast'
-        jobs[str(raw)]=(speech_settings(plan,rate),fast_take(raw),f"S{scene['id']} реплика {j + 1} (короче)")
-    if not jobs:return
-    log(f'Озвучка S{scene["id"]:02d}: {len(jobs)} реплик не помещаются по времени, записываю их быстрее…')
-    try:synthesize(session,list(jobs.values()),log,lambda _:None)
-    except TaskCancelled:raise
-    except RuntimeError as exc:  # the first takes stay usable
-        check_cancelled()
-        log(f'Часть быстрых дублей не получилась ({exc}); использую первые варианты.')
+def speak(manifest,jobs,log):
+    """Record the lines in one run of the synthesizer. jobs: {raw file: speech plan}. Finished files survive a stop."""
+    from .worker_runner import run
+    info={file_digest(v['sample']):v for v in available_voices(manifest).values() if v.get('sample') and Path(v['sample']).is_file()}
+    voices={}
+    for plan in jobs.values():
+        digest=file_digest(plan['sample'])
+        known=info.get(digest,{})
+        voices[digest]=dict(sample=str(plan['sample']),digest=digest,name=known.get('name','Голос'),intervals=known.get('source_intervals'))
+    lines=[dict(text=plan['text'],voice=file_digest(plan['sample']),target=plan['target'],raw=str(raw),short=str(fast_take(raw))) for raw,plan in jobs.items()]
+    (manifest.folder/'dub'/'jobs.json').write_text(json.dumps(dict(voices=voices,jobs=lines,tempo=MAX_TEMPO),ensure_ascii=False,indent=1),encoding='utf-8')
+    record('speech','start',lines=len(lines),voices=[v['name'] for v in voices.values()])
+    run('speech_worker.py',manifest.folder,log)
+    missing=[raw for raw in jobs if not Path(raw).is_file()]
+    if missing:raise RuntimeError(f'Синтезатор не записал реплик: {len(missing)}. Повторите шаг 2: готовые сохранены.')
 
 
 def fill_missing_voices(manifest,scene_ids):
@@ -712,86 +697,72 @@ def fill_missing_voices(manifest,scene_ids):
     return filled
 
 
-def stage_voice(manifest, session, scene_ids, log,use_original=True):
-    """Speak every translated line in the cloned voice of the scene's speaker and lay it on the scene timeline."""
+def stage_voice(manifest, scene_ids, log):
+    """Speak every translated line in the cloned voice of its character and lay it on the scene timeline."""
     dub = manifest.folder / "dub"
     dub.mkdir(exist_ok=True)
-    needs_original=any(not scene.get('voice_sample') and not seg.get('voice_override') and not seg.get('original_voice_sample')
-                       for scene in manifest.data['scenes'] if scene['id'] in scene_ids for seg in scene.get('segments',[]))
-    if use_original and needs_original:stage_original_voices(manifest,log)
-    if use_original:
-        fill_missing_voices(manifest,scene_ids)
-        from .voice_worker import rebuild_samples
-        rebuild_samples(manifest,log)
+    if any(not scene.get('voice_sample') and not seg.get('voice_override') and not seg.get('original_voice_sample')
+           for scene in manifest.data['scenes'] if scene['id'] in scene_ids for seg in scene.get('segments',[])):
+        stage_original_voices(manifest,log)
+    fill_missing_voices(manifest,scene_ids)
+    from .voice_worker import rebuild_samples
+    rebuild_samples(manifest,log)
     scenes = [s for s in manifest.data['scenes'] if s['id'] in scene_ids and s.get('ru')]
     if not scenes:
         raise RuntimeError('Сначала переведите сцены или заполните перевод вручную.')
-    for i, scene in enumerate(scenes, 1):
-        log(f"Стадия 7а: озвучка сцены {scene['id']} ({i}/{len(scenes)})…")
-        def ready(index,text):
-            if not text.strip():return True
-            plan=speech_plan(manifest,scene,index,text)
-            entry=scene.get('speech_lines',{}).get(plan['key'],{})
-            return entry.get('signature')==plan['signature'] and Path(entry.get('fitted','missing')).is_file()
-        if all(ready(index,text) for index,text in enumerate(scene['ru'])) and Path(scene.get('dub_audio') or 'missing').is_file():
-            scene['voice_cache_stats']=dict(generated=0,reused=sum(bool(text.strip()) for text in scene['ru']))
-            manifest.save()
-            log(f'Озвучка S{scene["id"]:02d}: все реплики уже готовы; дорожка и липсинк сохранены.')
-            continue
-        invalidate_dub(manifest,scene)
-        items = []
+    work,jobs,counted=[],{},set()
+    for scene in scenes:
         cached=scene.setdefault('speech_lines',{})
-        lines=[]
-        jobs={}
-        generated_count=reused_count=refitted_count=0
-        for j, (segment, text) in enumerate(zip(scene["segments"], scene["ru"])):
-            if not text.strip():
-                continue
+        lines,stats=[],dict(generated=0,reused=0)
+        for j,(segment,text) in enumerate(zip(scene['segments'],scene['ru'])):
+            if not text.strip():continue
             plan=speech_plan(manifest,scene,j,text)
-            if use_original and not plan['sample']:
+            if not plan['sample']:
                 raise RuntimeError(f'У S{scene["id"]:02d}, реплика {j+1}, не определён оригинальный голос. Выберите голос персонажа вручную.')
             entry=cached.get(plan['key'],{})
             if entry.get('signature')==plan['signature'] and Path(entry.get('fitted','missing')).is_file():
-                reused_count+=1
-                lines.append((segment,plan,None,Path(entry['fitted']),j))
+                stats['reused']+=1
+                lines.append((segment,plan,None,Path(entry['fitted'])))
                 continue
             raw=dub/f'raw_{plan["raw_signature"][:20]}.wav'
-            previous_raw=Path(entry.get('raw','missing'))
-            reuse_raw=(entry.get('raw_signature')==plan['raw_signature'] or
-                       (not plan['revision'] and entry.get('signature')==plan['legacy_signature'])) and previous_raw.is_file()
-            if reuse_raw or raw.is_file():
-                if reuse_raw:raw=previous_raw
-                reused_count+=1
-                refitted_count+=1
-            else:
-                if str(raw) not in jobs:generated_count+=1
-                jobs[str(raw)]=(speech_settings(plan),raw,f"S{scene['id']} реплика {j + 1}")
-            lines.append((segment,plan,raw,None,j))
-        if reused_count:log(f'Озвучка S{scene["id"]:02d}: {reused_count} реплик уже готовы, использую сохранённые.')
-        finished=[]
-        def on_done(_):
-            finished.append(1)
-            log(f'Озвучка S{scene["id"]:02d}: готово {len(finished)}/{len(jobs)} новых реплик')
-        if jobs:
-            log(f'Озвучка S{scene["id"]:02d}: синтезирую 0/{len(jobs)} новых реплик…')
-            synthesize(session,list(jobs.values()),log,on_done)
-        retake_long_lines(session,scene,lines,dub,log)
-        for segment,plan,raw,fitted,j in lines:
+            if raw.is_file():
+                stats['reused']+=1
+                stats['refitted']=stats.get('refitted',0)+1
+            elif raw not in counted:stats['generated']+=1
+            counted.add(raw)
+            if not raw.is_file() or not fast_take(raw).is_file() and ff.speech_length(raw)>MAX_TEMPO*plan['target']:
+                jobs[raw]=dict(plan,target=min(plan['target'],jobs.get(raw,plan)['target']))
+            lines.append((segment,plan,raw,None))
+        ready=all(fitted is not None for *_,fitted in lines) and Path(scene.get('dub_audio') or 'missing').is_file()
+        scene['voice_cache_stats']=stats
+        if not ready:
+            invalidate_dub(manifest,scene)
+            work.append((scene,lines,stats))
+    manifest.save()
+    if not work:
+        log('Озвучка: все реплики уже готовы.')
+        return
+    if jobs:
+        fresh=sum(not raw.is_file() for raw in jobs)
+        log(f'Озвучка: синтезирую 0/{fresh} новых реплик…')
+        speak(manifest,jobs,log)
+    for scene,lines,stats in work:
+        check_cancelled()
+        items=[]
+        for segment,plan,raw,fitted in lines:
             if fitted is None:
-                fitted = dub / f"speech_{plan['signature'][:20]}.wav"
-                raw,length=best_take(raw)
-                ff.fit_speech(raw,plan['target'],fitted)
-                cached[plan['key']]=dict(signature=plan['signature'],raw_signature=plan['raw_signature'],raw=str(raw),fitted=str(fitted),
-                                         spoken_text=plan['text'],target_seconds=plan['target'],tempo=round(max(1,length/plan['target']),2))
-            items.append((fitted, segment["start"] - scene["start"]))
+                fitted=dub/f"speech_{plan['signature'][:20]}.wav"
+                take,length=best_take(raw)
+                ff.fit_speech(take,plan['target'],fitted)
+                scene['speech_lines'][plan['key']]=dict(signature=plan['signature'],raw_signature=plan['raw_signature'],raw=str(take),fitted=str(fitted),
+                                                        spoken_text=plan['text'],target_seconds=plan['target'],tempo=round(max(1,length/plan['target']),2))
+            items.append((fitted,segment['start']-scene['start']))
+        scene_audio=dub/f"scene_{scene['id']:03d}.wav"
+        ff.mix_lines(scene['end']-scene['start'],items,scene_audio)
+        scene['dub_audio']=str(scene_audio)
+        scene['voice_cache_stats']=stats
         manifest.save()
-        scene_audio = dub / f"scene_{scene['id']:03d}.wav"
-        ff.mix_lines(scene["end"] - scene["start"], items, scene_audio)
-        scene["dub_audio"] = str(scene_audio)
-        scene['voice_cache_stats']=dict(generated=generated_count,reused=reused_count)
-        if refitted_count:scene['voice_cache_stats']['refitted']=refitted_count
-        manifest.save()
-    log("Стадия 7а готова: реплики озвучены.")
+    log('Стадия 7а готова: реплики озвучены.')
 
 
 LIPSYNC_QUALITY = {
@@ -936,7 +907,8 @@ def stage_assemble(manifest, log, use_lipsync=True):
             if time.monotonic()-last[0] > .7:
                 last[0] = time.monotonic()
                 log(f'Сборка: {done:.1f}/{duration:.1f} с')
-        ff.render_film(source, parts, sound, output, progress)
+        way = ff.render_film(source, parts, sound, output, progress)
+        log({'copy': 'Картинка взята из исходного видео без перекодирования.', 'gpu': 'Видео записала видеокарта.', 'cpu': 'Видео записал процессор: видеокарта не смогла.'}[way])
     finally:
         sound.unlink(missing_ok=True)
     manifest.data['assembled_signature'] = signature
@@ -1082,63 +1054,6 @@ def _cancel_job(job):
     except Exception as exc:
         record('cancel', 'queue_cleanup_failed', error=str(exc))
     job.cancel()
-
-
-class _BatchProgress:
-    """Collect every finished line as soon as WanGP reports it."""
-
-    def __init__(self, on_file):
-        self.on_file = on_file
-
-    def on_output(self, payload):
-        if isinstance(payload, dict) and payload.get('path'):
-            self.on_file(str(payload.get('client_id', '')), payload['path'])
-
-
-def synthesize(session, jobs, log, on_done, batch=12):
-    """Speak many lines per queue submission. jobs: [(settings, target_wav, label)]; on_done runs once per saved line."""
-    if session is None:
-        raise RuntimeError('Нет подключения к очереди WanGP. Перезапустите приложение.')
-    if not hasattr(session, 'submit_manifest'):
-        for settings, target, label in jobs:
-            take_file(session, _first_output(_run_wan2gp(session, settings, None, label)), target)
-            on_done(target)
-        return
-    for start in range(0, len(jobs), batch):
-        check_cancelled()
-        chunk = jobs[start:start + batch]
-        tag = uuid.uuid4().hex[:12]
-        pending = {f'scene_studio_{tag}_{i}': target for i, (_, target, _) in enumerate(chunk)}
-        lock = threading.Lock()
-
-        def collect(client_id, path):
-            with lock:
-                target = pending.pop(client_id, None)
-            if target is None:
-                return
-            try:
-                take_file(session, path, target)
-                on_done(target)
-            except TaskCancelled:
-                pass
-            except OSError as exc:
-                record('voice_batch', 'collect_failed', path=str(path), error=str(exc))
-
-        settings = [dict(item, client_id=client_id) for client_id, (item, _, _) in zip(list(pending), chunk)]
-        record('voice_batch', 'submit', lines=[label for _, _, label in chunk], prompts=[item['prompt'] for item in settings])
-        job = session.submit_manifest(settings, callbacks=_BatchProgress(collect))
-        CURRENT['job'] = job
-        if CANCEL.is_set():
-            _cancel_job(job)
-        try:
-            result = job.result()
-        finally:
-            CURRENT['job'] = None
-        check_cancelled()
-        errors = [str(e) for e in getattr(result, 'errors', None) or []]
-        record('voice_batch', 'result', success=result.success, missing=len(pending), errors=errors)
-        if pending:
-            raise RuntimeError(errors[0] if errors else 'WanGP не вернул часть реплик. Повторите запуск: готовые реплики сохранены.')
 
 
 def cancel_current():

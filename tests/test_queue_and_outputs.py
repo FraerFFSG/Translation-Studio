@@ -1,14 +1,14 @@
 """The hang that needed a second click, intermediate files in outputs, batched speech and the single editing table."""
+import json
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
-from shared.utils.process_locks import acquire_main_GPU_ressources,set_main_generation_running
+from plugins.scene_studio.tests.fake_speech import Speech
 from plugins.scene_studio import plugin as ui
 from plugins.scene_studio.studio import pipeline as p,progress
 
@@ -33,35 +33,6 @@ def project(folder,texts=('Привет','Пока'),slot=1.):
     return m
 
 
-class Queue:
-    """WanGP's queue: takes the GPU for each batch and writes every result into outputs."""
-    def __init__(self,outputs,state=None,seconds=lambda settings:.8):
-        self.outputs,self.seconds,self.batches=Path(outputs),seconds,[]
-        self.state=state if state is not None else {'gen':{}}
-        self._session=SimpleNamespace(_state=self.state)
-        self.state['gen'].update(audio_file_list=['other.wav'],audio_file_settings_list=[{}])
-
-    def submit_manifest(self,settings,callbacks):
-        self.batches.append(settings)
-        done=threading.Event()
-        def work():
-            set_main_generation_running(self.state,True)
-            acquired=acquire_main_GPU_ressources(self.state)
-            for i,item in enumerate(settings if acquired else []):
-                path=tone(self.outputs/f'{len(self.batches)}_{i}.wav',self.seconds(item))
-                self.state['gen']['audio_file_list'].append(str(path))
-                self.state['gen']['audio_file_settings_list'].append(item)
-                callbacks.on_output({'client_id':item['client_id'],'path':str(path)})
-            self.state['gen'].pop('process_status',None)
-            set_main_generation_running(self.state,False)
-            done.set()
-        threading.Thread(target=work,daemon=True).start()
-        def result():
-            if not done.wait(25):raise RuntimeError('DEADLOCK')
-            return SimpleNamespace(success=True,errors=[],generated_files=[])
-        return SimpleNamespace(result=result,cancel=lambda:self.state['gen'].update(abort=True),done=False,webui_client_ids=())
-
-
 class QueueAndOutputsTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
@@ -80,7 +51,7 @@ class QueueAndOutputsTests(unittest.TestCase):
         m=project(self.folder)
         state={'gen':{}}
         app=ui.SceneStudioPlugin()
-        app.api_session=queue=Queue(self.outputs,state)
+        speech=Speech();patched=speech.patch();patched.start();self.addCleanup(patched.stop)
         with patch.object(p,'project_dir_for',return_value=self.folder),patch.object(p,'OUTPUTS_DIR',self.outputs):
             final=list(app.run_dub('v.mp4',['S01'],'',state))[-1]
         self.assertIn('Готовый фильм',final[2])
@@ -89,9 +60,7 @@ class QueueAndOutputsTests(unittest.TestCase):
             again=p.Manifest(self.folder)
             list(app.run_dub('v.mp4',['S01'],'',state))
         self.assertEqual(len(list(self.outputs.iterdir())),1,'an unchanged film must not be duplicated')
-        self.assertEqual(state['gen']['audio_file_list'],['other.wav'])
-        self.assertEqual(len(state['gen']['audio_file_settings_list']),1)
-        self.assertEqual(len(queue.batches),1)
+        self.assertEqual(speech.runs,[['Привет','Пока']])
         self.assertIsNone(state['gen'].get('process_status'))
 
     def test_second_click_does_not_touch_the_running_task(self):
@@ -109,12 +78,14 @@ class QueueAndOutputsTests(unittest.TestCase):
                 release.assert_not_called();acquire.assert_not_called()
         finally:p.WORK_LOCK.release()
 
-    def test_batches_map_every_file_to_its_line(self):
+    def test_every_recording_goes_to_its_line(self):
         texts=[f'Реплика номер {i}' for i in range(14)]
         m=project(self.folder,texts,slot=.5)
-        queue=Queue(self.outputs,seconds=lambda item:.2+.01*int(item['prompt'].split()[-1]))
-        p.stage_voice(m,queue,[1],lambda _:None)
-        self.assertEqual([len(b) for b in queue.batches],[12,2])
+        speech=Speech(lambda job:.2+.01*int(job['text'].split()[-1]))
+        with speech.patch():p.stage_voice(m,[1],lambda _:None)
+        self.assertEqual(speech.runs,[texts])
+        plan=json.loads((self.folder/'dub'/'jobs.json').read_text(encoding='utf-8'))
+        self.assertEqual([v['name'] for v in plan['voices'].values()],['Анна']);self.assertEqual({j['voice'] for j in plan['jobs']},set(plan['voices']))
         for i,entry in enumerate(m.data['scenes'][0]['speech_lines'].values()):
             self.assertEqual(entry['spoken_text'],texts[i])
             self.assertAlmostEqual(p.ff.audio_duration(entry['raw']),.2+.01*i,delta=.003)
@@ -123,28 +94,31 @@ class QueueAndOutputsTests(unittest.TestCase):
 
     def test_long_line_is_spoken_faster_and_marked_when_still_long(self):
         m=project(self.folder,['Очень длинная реплика'])
-        queue=Queue(self.outputs,seconds=lambda item:2 if 'speaking_rate' in item['custom_settings'] else 3)
-        p.stage_voice(m,queue,[1],lambda _:None)
-        self.assertEqual(queue.batches[1][0]['custom_settings']['speaking_rate'],'very_fast')
+        with Speech(lambda job:3,lambda job:2).patch():p.stage_voice(m,[1],lambda _:None)
         entry=next(iter(m.data['scenes'][0]['speech_lines'].values()))
         self.assertIn('_fast',entry['raw'])
         self.assertIn('сократите',p.editor_rows(m)[0][5])
+
+    def test_lines_of_another_synthesizer_are_spoken_again(self):
+        m=project(self.folder);speech=Speech()
+        with speech.patch(),patch.object(p,'SPEECH_ENGINE','old'):p.stage_voice(m,[1],lambda _:None)
+        self.assertEqual(p.pending_lines(m,[1]),{1:2})
+        with speech.patch():p.stage_voice(m,[1],lambda _:None)
+        self.assertEqual(len(speech.runs),2);self.assertEqual(p.pending_lines(m,[1]),{1:0})
 
     def test_cancel_keeps_finished_lines(self):
         m=project(self.folder,[f'Слово {i}' for i in range(13)],slot=.5)
         seen=[]
         def log(message):
-            p.check_cancelled()
             if 'готово' in message:
                 seen.append(message)
                 if len(seen)==3:p.CANCEL.set()
-        queue=Queue(self.outputs,seconds=lambda _:.3)
-        with self.assertRaises(p.TaskCancelled):p.stage_voice(m,queue,[1],log)
+        speech=Speech(lambda _:.3)
+        with speech.patch(),self.assertRaises(p.TaskCancelled):p.stage_voice(m,[1],log)
         p.CANCEL.clear()
-        kept=len(list((self.folder/'dub').glob('raw_*.wav')))
-        self.assertGreaterEqual(kept,3)
-        p.stage_voice(m,queue,[1],lambda _:None)
-        self.assertEqual(sum(map(len,queue.batches)),12+13-kept)
+        self.assertEqual(len(list((self.folder/'dub').glob('raw_*.wav'))),3)
+        with speech.patch():p.stage_voice(m,[1],lambda _:None)
+        self.assertEqual(len(speech.runs[1]),10)
 
     def test_intermediate_file_stays_a_moment_for_wangp_page(self):
         (self.folder/'dub').mkdir();sound=tone(self.outputs/'a.wav',.2)
@@ -168,7 +142,7 @@ class QueueAndOutputsTests(unittest.TestCase):
     def test_line_without_speaker_takes_the_neighbour_voice(self):
         m=project(self.folder)
         for key in ('speaker','original_voice_sample'):m.data['scenes'][0]['segments'][1].pop(key)
-        p.stage_voice(m,Queue(self.outputs),[1],lambda _:None)
+        with Speech().patch():p.stage_voice(m,[1],lambda _:None)
         self.assertIn('соседней',p.editor_rows(m)[1][5])
 
     def test_film_keeps_source_resolution_and_can_ignore_old_lipsync(self):

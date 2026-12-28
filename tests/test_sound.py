@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
 import numpy as np
@@ -174,6 +175,54 @@ class SoundTests(unittest.TestCase):
         output,*rest=self.film([*parts,(cursor,12.,None)]);self.check_everyday_file(output,*rest)
         red=lambda at:np.frombuffer(subprocess.run([ff.FFMPEG,'-v','error','-ss',str(at),'-i',str(output),'-frames:v','1','-vf','crop=40:40:20:100,scale=1:1','-f','rawvideo','-pix_fmt','rgb24','-'],capture_output=True,creationflags=ff.NO_WINDOW).stdout,'uint8')
         last=parts[-1];self.assertGreater(int(red(last[0]+.5)[0]),200)
+
+    def test_power_of_pieces(self):
+        sound=np.random.default_rng(0).normal(size=1003).astype('float32')
+        np.testing.assert_allclose(st.powers(sound,100),[(sound[i:i+100]**2).mean() for i in range(0,1003,100)],rtol=1e-5);self.assertEqual(len(st.powers(sound[:0],100)),0)
+
+    def usual(self,*options,name='usual.mp4',rate='25',size='320x240'):
+        path=self.folder/name
+        ff._run([ff.FFMPEG,'-y','-v','error','-f','lavfi','-i',f'testsrc2=s={size}:r={rate}:d=12','-f','lavfi','-i','sine=d=12','-c:v','libx264','-pix_fmt','yuv420p','-g','125','-c:a','aac',*options,str(path)])
+        return path
+
+    def test_untouched_picture_is_not_encoded_again(self):
+        self.source=self.usual();self.assertTrue(ff.plays_everywhere(self.source));self.assertTrue(ff.plays_everywhere(self.source,5))
+        with patch.object(ff,'_encode_film') as encode:output,(picture,sound),video,audio=self.film([(0.,12.,None)])
+        encode.assert_not_called()
+        pictures=lambda path:ff._run([ff.FFMPEG,'-v','error','-i',str(path),'-map','0:v:0','-f','md5','-']).stdout
+        self.assertEqual(pictures(output),pictures(self.source));self.assertEqual(len(video),300)
+        self.assertEqual((sound['codec_name'],sound['channels']),('aac',2));self.assertAlmostEqual(float(picture['duration']),float(sound['duration']),delta=.05)
+        self.assertIn(b'moov',output.read_bytes()[:4000])
+
+    def test_unusual_picture_is_encoded(self):
+        for name,options in dict(keys=('-g','300','-keyint_min','300','-sc_threshold','0'),deep=('-pix_fmt','yuv420p10le'),hevc=('-c:v','libx265','-x265-params','log-level=none'),
+                                 gaps=('-vf',"select='not(between(n,60,75))'",'-fps_mode','vfr')).items():
+            self.assertFalse(ff.plays_everywhere(self.usual(*options,name=name+'.mp4')),name)
+        self.assertFalse(ff.plays_everywhere(self.usual(name='big.mp4',size='2560x1440')))
+
+    def test_processor_helps_when_the_card_refuses(self):
+        refused=[*ff.film_encoder(25)];refused[refused.index('-preset')+1]='no-such-preset'
+        encoder=ff.film_encoder
+        with patch.object(ff,'nvenc_available',lambda:True),patch.object(ff,'film_encoder',lambda fps,seconds=0,gpu=True:refused if gpu else encoder(fps,seconds,False)):
+            sf.write(self.folder/'t.wav',np.stack([self.music]*2,1),RATE)
+            self.assertEqual(ff.render_film(self.source,[(0.,12.,None)],self.folder/'t.wav',self.folder/'film.mp4'),'cpu')
+            tiny=self.folder/'tiny.mp4'
+            ff._run([ff.FFMPEG,'-y','-v','error','-i',str(self.source),'-t','1','-vf','scale=64:48','-an',*ff.video_encoder(20),str(tiny)])  # NVENC takes nothing this small
+        self.assertEqual(ff.probe(tiny)['width'],64)
+
+    def test_stop_is_not_taken_for_a_broken_card(self):
+        def stop(_):raise p.TaskCancelled('стоп')
+        sf.write(self.folder/'t.wav',np.stack([self.music]*2,1),RATE)
+        with patch.object(ff,'nvenc_available',lambda:True),patch.object(ff,'film_encoder',lambda *_:ff.video_encoder(20)),patch.object(ff,'video_encoder',lambda *_:['-c:v','libx264']):
+            with self.assertRaises(p.TaskCancelled):ff.render_film(self.source,[(0.,12.,None)],self.folder/'t.wav',self.folder/'film.mp4',stop)
+
+    def test_stop_ends_all_pieces(self):
+        def stop(done):
+            if done>.2:raise p.TaskCancelled('стоп')
+        jobs=[(['-f','lavfi','-i','testsrc2=s=640x360:r=25:d=600','-c:v','libx264','-preset','slow',str(self.folder/f'{i}.mp4')],600) for i in range(9)]
+        import time;began=time.monotonic()
+        with self.assertRaises(p.TaskCancelled):ff._together(jobs,stop)
+        self.assertLess(time.monotonic()-began,15);self.assertLessEqual(len(list(self.folder.glob('?.mp4'))),5)
 
     def test_frame_rates_and_sizes_are_usual(self):
         rate=lambda nominal,average:ff.film_rate(dict(nominal_fps=nominal,fps=average))[0]

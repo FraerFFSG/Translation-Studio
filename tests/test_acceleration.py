@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
+from plugins.scene_studio.tests.fake_speech import Speech
 from plugins.scene_studio.studio import pipeline as p
 from plugins.scene_studio.studio.fast_worker import render_cached_scene
 from plugins.scene_studio.studio.voice_worker import split_on_speakers,reference_quality
@@ -29,31 +30,27 @@ class AccelerationTests(unittest.TestCase):
             p.ff.cut_audio(source,0,1,sample)
             m.data.update(source=str(source),video=str(source),probe=p.ff.probe(source),scenes=[dict(id=1,start=0,end=2,length=2,
                 voice_sample=str(sample),segments=[dict(start=0,end=1,text='Hello'),dict(start=1,end=2,text='Bye')],ru=['Привет','Пока'],ru_done=True)])
-            calls=[]
-            def submit(settings,callbacks):
-                calls.append(settings['prompt'])
-                return SimpleNamespace(result=lambda:SimpleNamespace(success=True,generated_files=[str(sample)],errors=[]))
-            session=SimpleNamespace(submit_task=submit)
-            p.stage_voice(m,session,[1],lambda _:None)
-            self.assertEqual(len(calls),2)
+            speech=Speech();patched=speech.patch();patched.start();self.addCleanup(patched.stop)
+            p.stage_voice(m,[1],lambda _:None)
+            self.assertEqual(speech.runs,[['Привет','Пока']])
             rows=p.translation_rows(m);rows[0][-1]='Здравствуйте'
             p.save_translation(m,rows,p.translation_revision(m))
-            p.stage_voice(m,session,[1],lambda _:None)
-            self.assertEqual(calls,['Привет','Пока','Здравствуйте'])
+            p.stage_voice(m,[1],lambda _:None)
+            self.assertEqual(speech.runs[1:],[['Здравствуйте']])
             self.assertEqual(m.data['scenes'][0]['voice_cache_stats'],dict(generated=1,reused=1))
             scene=m.data['scenes'][0]
             scene.update(dubbed_clip=str(source),fast_lipsync={'signature':'keep'})
             m.data['assembled']=str(source)
             stamp=Path(scene['dub_audio']).stat().st_mtime_ns
-            p.stage_voice(m,session,[1],lambda _:None)
-            self.assertEqual(len(calls),3)
+            p.stage_voice(m,[1],lambda _:None)
+            self.assertEqual(len(speech.runs),2)
             self.assertEqual(scene['fast_lipsync']['signature'],'keep')
             self.assertEqual(m.data['assembled'],str(source))
             self.assertEqual(Path(scene['dub_audio']).stat().st_mtime_ns,stamp)
             scene['segments'][0]['tts_revision']=1
             p.invalidate_dub(m,scene)
-            p.stage_voice(m,session,[1],lambda _:None)
-            self.assertEqual(len(calls),4)
+            p.stage_voice(m,[1],lambda _:None)
+            self.assertEqual(speech.runs[2:],[['Здравствуйте']])
             self.assertEqual(scene['voice_cache_stats']['generated'],1)
 
     def test_only_changed_lipsync_window_is_rendered_again(self):

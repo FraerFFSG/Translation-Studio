@@ -5,6 +5,7 @@ from html import escape
 from pathlib import Path
 from urllib.parse import quote
 
+from . import grammar
 from . import pipeline as p
 from .diagnostics import record
 
@@ -57,7 +58,7 @@ def render(manifest=None):
         play = f"<button type='button' class='sl-play' data-audio='{escape(sample)}' title='Послушать голос персонажа'>▶</button>" if sample else '<span></span>'
         note = '' if sample or not used.get(key) else 'голос возьмётся из его реплик'
         out.append(f"<label class='sl-person' data-voice='{escape(key)}' style='--who:{color[key]}'>{play}<input class='sl-name' value='{escape(voice['name'], quote=True)}' "
-                   f"maxlength='40' title='Имя можно изменить прямо здесь' spellcheck='false'><small>реплик: <b class='sl-count'>{used.get(key, 0)}</b></small><small class='sl-hint'>{note}</small>"
+                   f"maxlength='40' title='Имя можно изменить прямо здесь. Если плагин принял мужчину за женщину или наоборот, начните имя со слова «Мужчина» или «Женщина»: «я купила» в его репликах станет «я купил»' spellcheck='false'><small>реплик: <b class='sl-count'>{used.get(key, 0)}</b></small><small class='sl-hint'>{note}</small>"
                    + ("<select class='sl-merge' title='Все реплики перейдут к выбранному персонажу'><option value=''>Это тот же человек, что…</option>"
                       + ''.join(f"<option value='{escape(k)}'>{escape(v['name'])}</option>" for k, v in voices.items() if k != key) + '</select>'
                       if len(voices) > 1 and not key.startswith('MANUAL_') else '') + '</label>')
@@ -136,6 +137,25 @@ def merge(manifest, voice, into):
     return count
 
 
+def regender_lines(manifest, voice, before):
+    """The new name tells that a man speaks and not a woman, or the other way round: put «я купила» right in the translation."""
+    kind = grammar.kind_of_name(p.available_voices(manifest)[voice]['name'])
+    if not kind or kind == before:
+        return 0
+    count = 0
+    for scene in manifest.data['scenes']:
+        texts = scene.get('ru') or []
+        for i, segment in enumerate(scene.get('segments', [])[:len(texts)]):
+            better = grammar.regender(str(texts[i] or ''), kind)
+            if voice_of(scene, segment) == voice and better != str(texts[i] or ''):
+                texts[i] = better
+                count += 1
+                p.invalidate_dub(manifest, scene)
+    if count:
+        p.write_srt(manifest, manifest.data['scenes'])
+    return count
+
+
 def summary(manifest):
     """«Голосов в видео: 3»: how many people really have lines."""
     return len([voice for voice, lines in counts(manifest).items() if voice and lines])
@@ -172,8 +192,13 @@ def apply(manifest, payload):
             words = f'Персонаж изменён, реплик: {count}. Шаг 2 озвучит заново только их.'
         elif kind == 'name':
             if action['voice'] in p.available_voices(manifest) and str(action.get('name') or '').strip():
+                before = p.available_voices(manifest)[action['voice']]
                 manifest.data.setdefault('voice_names', {})[action['voice']] = str(action['name']).strip()[:40]
                 words = 'Имя персонажа сохранено.'
+                count = regender_lines(manifest, action['voice'], grammar.kind_of_name(before['name']) or before.get('kind'))
+                if count:
+                    answer['redraw'] = True
+                    words += f' Исправлено реплик, где он говорит о себе: {count}. Шаг 2 озвучит заново только их.'
         elif kind == 'merge':
             if action['voice'] in p.available_voices(manifest):  # the page may repeat itself
                 name = p.available_voices(manifest).get(action['into'], {}).get('name', '')

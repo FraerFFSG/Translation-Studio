@@ -109,7 +109,7 @@ def main():
         session=WanGPSession(root=p.WGP_ROOT,output_dir=generated) if args.stage in ('all','voice') or args.lipsync_engine=='infinitetalk' else None
         try:
             if args.stage in ('all','voice'):
-                stage('voice',lambda:p.stage_voice(m,session,ids,log))
+                stage('voice',lambda:p.stage_voice(m,ids,log))
                 # Keep a playable full-length dub even while lip sync is running.
                 p.stage_assemble(m,log)
                 shutil.copyfile(m.data['assembled'],folder/'dub_without_lipsync.mp4')

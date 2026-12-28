@@ -68,7 +68,7 @@ def loudness(audio, rate=RATE):
     for b, a in _weighting(rate):
         audio = lfilter(b, a, audio, axis=0)
     block, step = min(len(audio), int(rate*.1)), int(rate*.05)
-    power = np.concatenate([[0], np.cumsum((audio**2).sum(axis=1))])
+    power = np.concatenate([[0], np.cumsum(audio[:, 0]**2+audio[:, 1]**2)])
     starts = np.arange(0, len(audio)-block+1, step)
     levels = (power[starts+block]-power[starts])/block
     if levels.max() < 1e-7:
@@ -82,7 +82,7 @@ def limit(audio, ceiling=.9, rate=RATE):
     """Peaks are pressed smoothly, a few milliseconds ahead of time."""
     import numpy as np
     from scipy.ndimage import minimum_filter1d, uniform_filter1d
-    peak = np.abs(audio).max(axis=1)
+    peak = np.maximum(np.abs(audio[:, 0]), np.abs(audio[:, 1]))  # much faster than max(axis=1)
     if not len(peak) or peak.max() <= ceiling:
         return audio
     size = int(rate*.004) | 1
@@ -104,11 +104,25 @@ def even(audio, rate=RATE, most=6.):
     return audio*10**(uniform_filter1d(change, int(rate*.1))/20)
 
 
+def middle_of(audio):
+    """Stereo to mono."""
+    return (audio[:, 0]+audio[:, 1])*.5
+
+
+def powers(audio, step):
+    """Mean power of every `step` samples, the last piece may be shorter."""
+    import numpy as np
+    if not len(audio):
+        return np.zeros(0)
+    starts = np.arange(0, len(audio), step)
+    return np.add.reduceat(audio.astype('float64')**2, starts)/np.diff([*starts, len(audio)])
+
+
 def promptly(audio, rate=RATE):
     """Without the breath before the first word: with it the line sounds late."""
     import numpy as np
     block = int(rate*.02)
-    power = np.array([float((audio[i:i+block]**2).mean()) for i in range(0, len(audio), block)])
+    power = powers(audio, block)
     if not len(power) or power.max() < 1e-9:
         return audio
     first = int(np.argmax(power > power.max()*10**-2.4))*block
@@ -130,9 +144,8 @@ def targets(levels, backgrounds):
 
 def spoken_bounds(voices, start, end, low, high):
     """Where the original voice really begins and ends, a little beyond the recognised words. voices starts at second `low`."""
-    import numpy as np
     step = int(RATE*.02)
-    power = np.array([float((voices[i:i+step]**2).mean()) for i in range(0, len(voices), step)])
+    power = powers(voices, step)
     if not len(power):
         return start, end
     index = lambda t: min(len(power)-1, max(0, int((t-low)*RATE/step)))
@@ -167,8 +180,8 @@ def voice_start(voice, low, start, end, before, spans):
     voice starts at second `low`; before: end of the previous line; spans: where the voice speaks."""
     import numpy as np
     step = int(RATE*.01)
-    mono = voice.mean(axis=1)
-    power = np.array([float((mono[i:i+step]**2).mean()) for i in range(0, len(mono)-step+1, step)])
+    mono = middle_of(voice)
+    power = powers(mono[:len(mono)//step*step], step)
     index = lambda t: min(len(power), max(0, round((t-low)*RATE/step)))
     if not len(power) or index(end) <= index(start):
         return start
@@ -199,7 +212,7 @@ def sounding(audio):
     """(first, last) second with speech in a Russian line: takes begin and end with silence."""
     import numpy as np
     step = int(RATE*.01)
-    power = np.array([float((audio[i:i+step]**2).mean()) for i in range(0, len(audio), step)])
+    power = powers(audio, step)
     if not len(power) or power.max() <= 0:
         return 0., len(audio)/RATE
     heard = np.flatnonzero(power > power.max()*10**-2.4)
@@ -224,6 +237,8 @@ def build(manifest, target, log, fixed=()):
     import numpy as np
     import soundfile as sf
     from . import ffmpeg_tools as ff
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Lock
     from scipy.signal import resample_poly
     folder, duration = manifest.folder/'background', manifest.data['probe']['duration']
     lines = film_lines(manifest)
@@ -240,57 +255,69 @@ def build(manifest, target, log, fixed=()):
     keep = manifest.data.get('original_voice', 'sounds')
     talk = manifest.data['background']['speech'] if separated else []
     total = round(duration*RATE)
+    one_reader = Lock()
 
     def read(file, start, count):
         if file is None or start >= file.frames:
             return np.zeros((count, 2), 'float32')
-        file.seek(max(0, start))
-        data = file.read(count, dtype='float32', always_2d=True)/LEVEL
+        with one_reader:
+            file.seek(max(0, start))
+            data = file.read(count, dtype='float32', always_2d=True)
+        data /= LEVEL
         return np.pad(data, ((0, count-len(data)), (0, 0)))
+
+    def original(i):
+        """What the film has under a line: (loudness of the voice, of the rest, bounds and sound of the voice, where it begins)."""
+        start, end, _ = lines[i]
+        before = max((b for a, b in said if a < start), default=0.)  # an untranslated neighbour keeps its words
+        after = min((a for a, b in said if a > start), default=duration)
+        low, top = max(0., min(before, start), start-.9), min(duration, max(after, end), end+.9)
+        voice = read(vocals or mix, round(low*RATE), max(1, round((top-low)*RATE)))
+        inner = slice(round((start-low)*RATE), round((end-low)*RATE))
+        rest = loudness((read(mix, round(low*RATE), len(voice))-voice)[inner]) if vocals else None
+        a, b = spoken_bounds(middle_of(voice), start, end, low, (low, top)) if vocals else (start, end)
+        if i and lines[i-1][1] == before and start-before < .4:  # the breath between two replaced lines belongs to them
+            a = min(a, before)
+        moved = vocals and not any(x <= start < y for x, y in fixed)
+        return loudness(voice[inner]), rest, (a, b, voice[inner].copy()), voice_start(voice, low, start, end, before, talk) if moved else None
+
+    def russian(line, want, voice):
+        """The Russian speech as loud as wanted and on the side of the original voice."""
+        path = line[2]
+        sound, rate = sf.read(path, dtype='float32')
+        sound = middle_of(sound) if sound.ndim > 1 else sound
+        if rate != RATE:
+            step = math.gcd(rate, RATE)
+            sound = resample_poly(sound, RATE//step, rate//step).astype('float32')
+        sound = even(promptly(sound))
+        left, right = (np.sqrt((voice**2).mean(axis=0))+1e-6) if vocals else (1., 1.)
+        tilt = max(.6, min(1.65, float(left/right)))**.5  # the speaker stays on his side of the picture
+        sound = np.stack([sound*tilt, sound/tilt], axis=1)
+        level = loudness(sound)
+        if level is not None:
+            sound = sound*10**(max(-30., min(30., want-level))/20)
+        edge = min(len(sound)//2, int(RATE*.005))
+        if edge:
+            sound[:edge] *= np.linspace(0, 1, edge)[:, None]
+            sound[-edge:] *= np.linspace(1, 0, edge)[:, None]
+        bounds = sounding(middle_of(sound))
+        return limit(sound).astype('float32'), bounds
+
+    pool = ThreadPoolExecutor(8)  # numpy and soundfile work at the same time in several threads
     try:
         log('Выравниваю громкость реплик…')
-        speech, spans, levels, behind, begins = [], [], [], [], []
-        for i, (start, end, path) in enumerate(lines):
-            before = max((b for a, b in said if a < start), default=0.)  # an untranslated neighbour keeps its words
-            after = min((a for a, b in said if a > start), default=duration)
-            low, top = max(0., min(before, start), start-.9), min(duration, max(after, end), end+.9)
-            voice = read(vocals or mix, round(low*RATE), max(1, round((top-low)*RATE)))
-            inner = slice(round((start-low)*RATE), round((end-low)*RATE))
-            levels.append(loudness(voice[inner]))
-            behind.append(loudness((read(mix, round(low*RATE), len(voice))-voice)[inner]) if vocals else None)
-            a, b = spoken_bounds(voice.mean(axis=1), start, end, low, (low, top)) if vocals else (start, end)
-            if i and lines[i-1][1] == before and start-before < .4:  # the breath between two replaced lines belongs to them
-                a = min(a, before)
-            spans.append((a, b, voice[inner]))
-            moved = vocals and not any(x <= start < y for x, y in fixed)
-            begins.append(voice_start(voice, low, start, end, before, talk) if moved else None)
+        levels, behind, spans, begins = zip(*pool.map(original, range(len(lines)))) if lines else ((), (), (), ())
         wanted, middle = targets(levels, behind)
-        shifts, busy = [], 0.
-        for i, ((start, _, path), want, (_, _, voice)) in enumerate(zip(lines, wanted, spans)):
-            sound, rate = sf.read(path, dtype='float32')
-            sound = sound.mean(axis=1) if sound.ndim > 1 else sound
-            if rate != RATE:
-                step = math.gcd(rate, RATE)
-                sound = resample_poly(sound, RATE//step, rate//step).astype('float32')
-            sound = even(promptly(sound))
-            left, right = (np.sqrt((voice**2).mean(axis=0))+1e-6) if vocals else (1., 1.)
-            tilt = max(.6, min(1.65, float(left/right)))**.5  # the speaker stays on his side of the picture
-            sound = np.stack([sound*tilt, sound/tilt], axis=1)
-            level = loudness(sound)
-            if level is not None:
-                sound = sound*10**(max(-30., min(30., want-level))/20)
-            edge = min(len(sound)//2, int(RATE*.005))
-            if edge:
-                sound[:edge] *= np.linspace(0, 1, edge)[:, None]
-                sound[-edge:] *= np.linspace(1, 0, edge)[:, None]
-            at, (first, last) = start, sounding(sound.mean(axis=1))
+        speech, shifts, busy = [], [], 0.
+        for i, ((start, _, _), (sound, (first, last))) in enumerate(zip(lines, pool.map(russian, lines, wanted, [voice for *_, voice in spans]))):
+            at = start
             if begins[i] is not None:
                 at = max(0., begins[i]-first, min(start, busy+.02-first))  # not into the end of the line before
                 if at > start and at+last > (lines[i+1][0] if i+1 < len(lines) else duration):
                     at = start
                 shifts.append(at-start)
             busy = max(busy, at+last)
-            speech.append((round(at*RATE), limit(sound).astype('float32')))
+            speech.append((round(at*RATE), sound))
         log(f'Свожу звук: реплик {len(lines)}, обычная громкость речи {middle:.0f} LUFS.')
         if any(abs(x) > .1 for x in shifts):
             log(f'Начало реплик подогнано под голос в фильме: {sum(abs(x) > .1 for x in shifts)} из {len(shifts)}.')
@@ -299,29 +326,34 @@ def build(manifest, target, log, fixed=()):
             words = [(0., duration)] if keep == 'none' else join(
                 words + [(a-.1, b+.25) for a, b in said] + [(a-.25, b+.25) for a, b in talk] + [(at/RATE, (at+len(sound))/RATE) for at, sound in speech])
         size = 30*RATE
+
+        def piece(at):
+            count = min(size, total-at)
+            block = read(mix, at, count)
+            removed = np.zeros(count, 'float32')
+            for a, b in words:
+                if b+FADE < at/RATE or a-FADE > (at+count)/RATE:
+                    continue
+                first, last = max(0, round((a-FADE)*RATE)-at), min(count, round((b+FADE)*RATE)-at)
+                if last <= first:
+                    continue
+                t = (np.arange(first, last)+at)/RATE
+                removed[first:last] = np.maximum(removed[first:last], np.clip(np.minimum(t-(a-FADE), (b+FADE)-t)/FADE, 0, 1))
+            if vocals:
+                block = block-read(vocals, at, count)*removed[:, None]
+            elif removed.any():
+                block = block*(1-.88*removed[:, None])
+            for start, sound in speech:
+                first, last = max(start, at), min(start+len(sound), at+count)
+                if last > first:
+                    block[first-at:last-at] += sound[first-start:last-start]
+            return np.clip(limit(block, .97), -1, 1)
         with sf.SoundFile(target, 'w', samplerate=RATE, channels=2, format='WAV', subtype='PCM_16') as out:
-            for at in range(0, total, size):
-                count = min(size, total-at)
-                block = read(mix, at, count)
-                removed = np.zeros(count, 'float32')
-                for a, b in words:
-                    if b+FADE < at/RATE or a-FADE > (at+count)/RATE:
-                        continue
-                    first, last = max(0, round((a-FADE)*RATE)-at), min(count, round((b+FADE)*RATE)-at)
-                    if last <= first:
-                        continue
-                    t = (np.arange(first, last)+at)/RATE
-                    removed[first:last] = np.maximum(removed[first:last], np.clip(np.minimum(t-(a-FADE), (b+FADE)-t)/FADE, 0, 1))
-                if vocals:
-                    block = block-read(vocals, at, count)*removed[:, None]
-                elif removed.any():
-                    block = block*(1-.88*removed[:, None])
-                for start, sound in speech:
-                    first, last = max(start, at), min(start+len(sound), at+count)
-                    if last > first:
-                        block[first-at:last-at] += sound[first-start:last-start]
-                out.write(np.clip(limit(block, .97), -1, 1))
+            for group in range(0, total, 8*size):  # a long film must not wait in memory
+                for block in pool.map(piece, range(group, min(total, group+8*size), size)):
+                    out.write(block)
     finally:
+        pool.shutdown(cancel_futures=True)
         for file in (mix, vocals):
             if file:
                 file.close()

@@ -26,7 +26,7 @@ KINDS = {
     'background': ('Отделение голосов от фона', 'Отделяю речь от музыки и шумов: они останутся в фильме', 'time', 18, .27, False),
     'voices': ('Определение голосов', 'Разделяю говорящих и беру образцы голосов', 'time', 13, .1, False),
     'translate': ('Перевод', 'Перевожу реплики на русский', 'реплик', 14, .2, False),
-    'tts': ('Озвучка реплик', 'Записываю русскую речь', 'реплик', 13, 1.8, False),
+    'tts': ('Озвучка реплик', 'Записываю русскую речь', 'реплик', 110, 3.1, False),
     'lipsync': ('Синхронизация губ', 'Подгоняю губы под русскую речь', 'кадров', 25, 2.3, False),
     'infinitetalk': ('Синхронизация губ · InfiniteTalk', 'Создаю кадры с новой мимикой', 'фрагментов', 60, 180, True),
     'assemble': ('Сборка фильма', 'Свожу звук и записываю видео', 'time', 6, .08, False),
@@ -38,7 +38,8 @@ KINDS = {
 
 
 # Variants whose speed is nothing like the default one: (start, seconds per unit).
-VARIANT_SPEED = {('translate', 'uncensored'): (32, .93)}
+VARIANT_SPEED = {('translate', 'uncensored'): (32, .93), ('assemble', 'copy'): (4, .035), ('assemble', 'gpu-film'): (5, .045), ('assemble', 'gpu-film-hd'): (6, .057),
+                 ('assemble', 'gpu-parts'): (8, .08), ('assemble', 'gpu-parts-hd'): (8, .13), ('assemble', 'film-hd'): (6, .18), ('assemble', 'parts-hd'): (6, .3)}
 
 
 def _base(kind, units, variant):
@@ -47,7 +48,7 @@ def _base(kind, units, variant):
 
 
 # These stages run in WanGP's own queue, which lives only while the page is open.
-QUEUE_KINDS = {'tts', 'infinitetalk', 'frames', 'motion'}
+QUEUE_KINDS = {'infinitetalk', 'frames', 'motion'}
 
 
 def clock(seconds):

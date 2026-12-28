@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from plugins.scene_studio.tests.fake_speech import Speech
 from plugins.scene_studio import plugin as ui
 from plugins.scene_studio.studio import pipeline as p
 from shared.api_webui import GradioWanGPSession
@@ -37,18 +38,13 @@ class WorkflowTests(unittest.TestCase):
             validate_russian_lines(['Hello friends'],['Hello friends'])
         self.assertEqual(validate_russian_lines(['We are in Olympia'],['Мы в Olympia']),['Мы в Olympia'])
 
-    def test_explicit_standard_voice_can_assemble_without_photo(self):
+    def test_film_sounds_with_the_new_speech(self):
         import numpy as np
         with tempfile.TemporaryDirectory() as folder:
             m = sample(folder)
-            spoken = Path(folder)/'tts.wav'
-            p.ff._run([p.ff.FFMPEG,'-y','-v','error','-f','lavfi','-i','sine=frequency=880:duration=2',str(spoken)])
-            def submit(settings, callbacks):
-                self.assertEqual(settings['audio_prompt_type'], '')
-                self.assertNotIn('audio_guide', settings)
-                self.assertEqual(settings['custom_settings']['language'], 'ru')
-                return SimpleNamespace(result=lambda: SimpleNamespace(success=True,generated_files=[str(spoken)],errors=[]))
-            p.stage_voice(m, SimpleNamespace(submit_task=submit), [1], lambda _:None,use_original=False)
+            voice=Path(folder)/'voice.wav';Speech.tone(voice,2)
+            m.data['scenes'][0]['voice_sample']=str(voice)
+            with Speech(lambda job:2).patch():p.stage_voice(m, [1], lambda _:None)
             self.assertTrue(Path(m.data['scenes'][0]['dub_audio']).is_file())
             outputs=Path(folder)/'outputs'
             with patch.object(p,'OUTPUTS_DIR',outputs):

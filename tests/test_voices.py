@@ -4,8 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import Mock,patch
+from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
 import numpy as np
 import soundfile as sf
@@ -56,11 +55,10 @@ class VoiceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             m=p.Manifest(folder)
             m.data['scenes']=[dict(id=1,start=0,end=2,ru=['Привет'],segments=[dict(start=0,end=2,text='Hello')])]
-            session=SimpleNamespace(submit_task=Mock())
-            with patch.object(p,'stage_original_voices'):
+            with patch.object(p,'stage_original_voices'),patch.object(p,'speak') as speak:
                 with self.assertRaisesRegex(RuntimeError,'оригинальный голос'):
-                    p.stage_voice(m,session,[1],lambda _:None)
-            session.submit_task.assert_not_called()
+                    p.stage_voice(m,[1],lambda _:None)
+            speak.assert_not_called()
 
     def test_editor_override_saves_and_invalidates_old_dub(self):
         with tempfile.TemporaryDirectory() as folder:

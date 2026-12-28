@@ -24,7 +24,7 @@ from .studio.acceleration import UncensoredTranslator
 from .studio.progress import Stage, Tracker, options, panel
 from .studio.diagnostics import record, LOG_PATH, CALL_ID
 
-PlugIn_Name = "Translation Studio 1.2.0"
+PlugIn_Name = "Translation Studio 1.3.1"
 PlugIn_Id = "SceneStudio"
 TABLE_HEADERS = ["Сцена", "Начало", "Конец", "Длит., с", "Язык", "Людей", "Персонажи", "Перевод", "Замена", "Голос", "Озвучка"]
 WHISPER_MODELS = ["medium", "large-v3", "base"]
@@ -159,8 +159,13 @@ def background_stage(manifest, later=False):
 
 def assemble_stage(manifest, lipsync=False):
     changed = lipsync or any(s.get("swapped_clip") for s in manifest.data["scenes"])
-    height = min(manifest.data["probe"].get("width", 1280), manifest.data["probe"].get("height", 720))
-    return Stage("assemble", float(manifest.data["probe"]["duration"]), ("parts" if changed else "film") + ("-hd" if height > 800 else ""))
+    probe, source = manifest.data["probe"], manifest.data.get("source")
+    source = source if source and Path(source).is_file() else manifest.data.get("video", "missing")
+    if not changed and Path(source).is_file() and pipeline.ff.plays_everywhere(source, 60):
+        way = "copy"
+    else:
+        way = ("gpu-" if pipeline.ff.nvenc_available() else "") + ("parts" if changed else "film") + ("-hd" if min(probe.get("width", 1280), probe.get("height", 720)) > 800 else "")
+    return Stage("assemble", float(probe["duration"]), way)
 
 
 def plan_dub(manifest, ids, lipsync=False, engine=LIPSYNC_ENGINES[0]):
@@ -169,7 +174,7 @@ def plan_dub(manifest, ids, lipsync=False, engine=LIPSYNC_ENGINES[0]):
     scenes = [s for s in manifest.data["scenes"] if s["id"] in ids]
     pending = {i: n for i, n in pipeline.pending_lines(manifest, ids).items() if n}
     stages = [background_stage(manifest)] + ([Stage("voices", length)] if needs_voices(manifest, ids) else [])
-    stages.append(Stage("tts", sum(pending.values()), parts=pending, cached=not pending and all(s.get("dub_audio") for s in scenes)))
+    stages.append(Stage("tts", sum(pending.values()), "omnivoice", parts=pending, cached=not pending and all(s.get("dub_audio") for s in scenes)))
     if lipsync:
         fast = engine.startswith("MuseTalk")
         todo = [s for s in scenes if s["id"] in pending or not s.get("dubbed_clip") or not s.get("dub_audio") or fast != bool(s.get("fast_lipsync"))]
@@ -958,7 +963,10 @@ class SceneStudioPlugin(WAN2GPPlugin):
                     pipeline.stage_original_voices(current, log, voice_count(speaker_count))
             if not spoken.state == 'cached':
                 log.stage('tts')
-            pipeline.stage_voice(current, self.api_session, ids, log)  # WanGP queue: claims the GPU itself
+                with self._gpu(state, log):
+                    pipeline.stage_voice(current, ids, log)
+            else:
+                pipeline.stage_voice(current, ids, log)
             if lipsync:
                 fast = engine.startswith('MuseTalk')
                 if synced.state != 'cached':

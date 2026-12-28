@@ -17,7 +17,10 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def _run(args):
-    proc = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+    run = lambda args: subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+    proc = run(args)
+    if proc.returncode != 0 and 'h264_nvenc' in args:  # a tiny picture or a busy card: the processor does it
+        proc = run(_on_processor(args))
     if proc.returncode != 0:
         raise RuntimeError("ffmpeg failed: " + proc.stderr.strip()[-600:])
     return proc
@@ -25,14 +28,21 @@ def _run(args):
 
 @lru_cache(maxsize=1)
 def nvenc_available():
-    result=subprocess.run([FFMPEG,'-v','error','-f','lavfi','-i','color=s=64x64:d=0.05','-frames:v','1',
+    # NVENC refuses pictures below 145x49: a smaller sample would say «no» on every card.
+    result=subprocess.run([FFMPEG,'-v','error','-f','lavfi','-i','color=s=320x240:d=0.05','-frames:v','1',
                            '-c:v','h264_nvenc','-f','null','-'],capture_output=True,creationflags=NO_WINDOW)
     return result.returncode==0
 
 
-def video_encoder(quality=18):
-    if nvenc_available():return ['-c:v','h264_nvenc','-preset','p4','-cq',str(quality),'-b:v','0','-pix_fmt','yuv420p']
+def video_encoder(quality=18,preset='p4'):
+    if nvenc_available():return ['-c:v','h264_nvenc','-preset',preset,'-cq',str(quality),'-b:v','0','-pix_fmt','yuv420p']
     return ['-c:v','libx264','-preset','veryfast','-crf',str(quality),'-pix_fmt','yuv420p']
+
+
+def _on_processor(args):
+    """The same command with video_encoder's settings for libx264."""
+    at=args.index('h264_nvenc')-1
+    return [*args[:at],'-c:v','libx264','-preset','veryfast','-crf',args[at+5],*args[at+8:]]
 
 
 def stream_info(path):
@@ -220,22 +230,109 @@ def _progress(args, duration, on_progress):
         raise RuntimeError(text[-1500:] or 'ffmpeg не смог собрать фильм.')
 
 
-def film_encoder(fps, seconds=0, quality=20):
+def film_encoder(fps, seconds=0, gpu=True):
     """H.264 that plays from a USB stick: a key frame every second makes rewinding work, the limited bitrate suits slow players.
 
     A usual (FAT32) stick takes no file above 4 GB, so a long film gets a lower ceiling."""
     gop = str(max(1, round(fps)))
     ceiling = int(max(2500, min(20000, 3.8e9*8/1000/max(seconds, 1)-200)))
     limits = ['-maxrate', f'{ceiling}k', '-bufsize', f'{ceiling}k', '-g', gop, '-bf', '2', '-profile:v', 'high', '-pix_fmt', 'yuv420p']
-    if nvenc_available():
-        return ['-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', str(quality), '-b:v', '0', '-forced-idr', '1', '-strict_gop', '1', *limits]
-    return ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', str(quality), '-keyint_min', gop, '-sc_threshold', '0', '-flags', '+cgop', *limits]
+    if gpu:
+        return ['-c:v', 'h264_nvenc', '-preset', 'p3', '-rc', 'vbr', '-cq', '25', '-b:v', '0', '-forced-idr', '1', '-strict_gop', '1', *limits]
+    return ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-keyint_min', gop, '-sc_threshold', '0', '-flags', '+cgop', *limits]
+
+
+KEY_GAP = 8.  # seconds between key frames: films from the internet have five to seven
+
+
+def plays_everywhere(source, seconds=0):
+    """The picture is already what a television expects and can go into the film as it is. seconds: look only at the beginning."""
+    info = Path(source).stat()
+    return _plays_everywhere(str(source), info.st_size, info.st_mtime_ns, seconds)
+
+
+@lru_cache(maxsize=32)
+def _plays_everywhere(source, size, _, seconds):
+    try:
+        info, video = probe(source), picture_stream(stream_info(source))
+        rate, fps = film_rate(info)
+        number = lambda key: float(video.get(key) or 0)
+        if (video['codec_name'] != 'h264' or video.get('profile') not in ('Constrained Baseline', 'Main', 'High') or not 0 < number('level') <= 42
+                or video.get('pix_fmt') != 'yuv420p' or video.get('field_order', 'progressive') not in ('progressive', 'unknown') or rotation(video)
+                or video.get('sample_aspect_ratio', '1:1') not in ('1:1', '0:1') or film_size(info['width'], info['height']) != (info['width'], info['height'])
+                or size > 3.7e9 or size*8/max(info['duration'], 1) > 2e7):
+            return False
+        rows = _run([FFPROBE, '-v', 'error', '-select_streams', str(video['index']), *(['-read_intervals', f'%+{seconds}'] if seconds else []),
+                     '-show_entries', 'packet=pts_time,flags', '-of', 'csv=p=0', source]).stdout.split()
+        frames = sorted((float(row.split(',')[0]), 'K' in row.split(',')[1]) for row in rows)
+    except (RuntimeError, OSError, ValueError, KeyError, IndexError):
+        return False
+    if len(frames) < 2 or not frames[0][1] or abs(frames[0][0]) > .02:
+        return False
+    end = frames[-1][0] if seconds else info['duration']
+    keys = [at for at, key in frames if key]
+    # Every frame in its place: a drifting picture would leave the new sound behind.
+    return (all(abs(at-i/fps) < .003 for i, (at, _) in enumerate(frames)) and end-frames[-1][0] < .5
+            and max(b-a for a, b in zip(keys, [*keys[1:], frames[-1][0]])) <= KEY_GAP)
 
 
 def render_film(source, parts, audio, output, on_progress=None):
-    """The whole film in one pass with one continuous soundtrack, so picture and sound cannot drift apart.
+    """The whole film with one continuous soundtrack, so picture and sound cannot drift apart. Returns how the picture was made.
 
-    parts: (start, end, replacement clip or None) covering the film without gaps."""
+    parts: (start, end, replacement clip or None) covering the film without gaps. A picture nobody has changed is taken as it is;
+    otherwise the video card encodes it, and the processor only when the card cannot."""
+    if len(parts) == 1 and not parts[0][2] and plays_everywhere(source):
+        picture = picture_stream(stream_info(source))['index']
+        _progress(['-i', str(source), '-i', str(audio), '-map', f'0:{picture}', '-c:v', 'copy', *FILM_SOUND, '-t', f'{parts[0][1]:.6f}', *FILM_FILE, str(output)],
+                  parts[0][1], on_progress)
+        return 'copy'
+    if nvenc_available():
+        try:
+            _encode_film(source, parts, audio, output, on_progress, True)
+            return 'gpu'
+        except RuntimeError as exc:
+            if type(exc) is not RuntimeError:  # stopped by the user
+                raise
+            from .diagnostics import record  # it needs this module itself
+            record('assemble', 'gpu_failed', error=str(exc)[-600:])
+    _encode_film(source, parts, audio, output, on_progress, False)
+    return 'cpu'
+
+
+FILM_SOUND = ['-map', '1:a:0', '-c:a', 'aac', '-profile:a', 'aac_low', '-b:a', '192k', '-ar', '48000', '-ac', '2']
+FILM_FILE = ['-map_metadata', '-1', '-map_chapters', '-1', '-sn', '-dn', '-video_track_timescale', '90000', '-movflags', '+faststart', '-brand', 'mp42']
+
+
+def _together(jobs, on_progress, workers=4):
+    """Several short pieces at once: starting ffmpeg takes longer than encoding a scene. jobs: (arguments, seconds)."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    from threading import Event
+    finished, stop = [0.]*len(jobs), Event()
+
+    def run(i):
+        def note(done):
+            if stop.is_set():
+                raise RuntimeError('Сборка остановлена.')
+            finished[i] = done
+        note(0.)
+        _progress(jobs[i][0], jobs[i][1], note)
+        finished[i] = jobs[i][1]
+    with ThreadPoolExecutor(workers) as pool:
+        waiting = {pool.submit(run, i) for i in range(len(jobs))}
+        try:
+            while waiting:
+                done, waiting = wait(waiting, timeout=.3, return_when='FIRST_EXCEPTION')
+                for future in done:
+                    future.result()
+                if on_progress:
+                    on_progress(sum(finished))  # here, not in the threads: it may stop everything
+        except BaseException:
+            stop.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+
+
+def _encode_film(source, parts, audio, output, on_progress, gpu):
     import tempfile
     info = probe(source)
     rate, fps = film_rate(info)
@@ -244,32 +341,31 @@ def render_film(source, parts, audio, output, on_progress=None):
     frames = max(1, round(total*fps))
     fit = f'scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height},setsar=1,fps={rate}'
     hold = 'tpad=stop=-1:stop_mode=clone'
-    sound = ['-map', '1:a:0', '-c:a', 'aac', '-profile:a', 'aac_low', '-b:a', '192k', '-ar', '48000', '-ac', '2']
     colours = ['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709'] if min(width, height) >= 700 else []
-    finish = [*colours, *sound, '-frames:v', str(frames), '-t', f'{frames/fps:.6f}', '-map_metadata', '-1', '-map_chapters', '-1', '-sn', '-dn',
-              '-video_track_timescale', '90000', '-movflags', '+faststart', '-brand', 'mp42', str(output)]
+    finish = [*colours, *FILM_SOUND, '-frames:v', str(frames), '-t', f'{frames/fps:.6f}', *FILM_FILE, str(output)]
     picture = picture_stream(stream_info(source))['index']
+    piece = video_encoder(12, 'p1') if gpu else ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '12', '-pix_fmt', 'yuv420p']
+    first = .5  # the share of the first of two passes
     with tempfile.TemporaryDirectory() as tmp:
         if len(parts) == 1:
             chosen = parts[0][2]
             args = ['-i', str(chosen or source), '-i', str(audio), '-map', '0:v:0' if chosen else f'0:{picture}', '-vf', f'{fit},{hold},setpts=N/({rate})/TB']
         else:
-            listing = []
+            listing, jobs = [], []
             for i, (start, end, clip) in enumerate(parts):  # exact frame numbers: rounding must not add up over a hundred scenes
                 count = round(end*fps)-round(start*fps)
                 if count < 1:
                     continue
                 path = Path(tmp)/f'{i:04d}.mp4'
                 where = ['-i', str(clip), '-map', '0:v:0'] if clip else ['-ss', f'{round(start*fps)/fps:.6f}', '-i', str(source), '-map', f'0:{picture}']
-                _progress([*where, '-vf', f'{fit},{hold}', '-an', '-frames:v', str(count), *video_encoder(12), '-video_track_timescale', '90000', str(path)], end-start,
-                          (lambda done, start=start: on_progress((start+done)*.6)) if on_progress else None)
+                jobs.append(([*where, '-vf', f'{fit},{hold}', '-an', '-frames:v', str(count), *piece, '-video_track_timescale', '90000', str(path)], end-start))
                 listing.append(path)
+            _together(jobs, (lambda done: on_progress(done*first)) if on_progress else None)
             text = Path(tmp)/'parts.txt'
             text.write_text(''.join(f"file '{path.as_posix()}'\n" for path in listing), encoding='utf-8')
             args = ['-f', 'concat', '-safe', '0', '-i', str(text), '-i', str(audio), '-map', '0:v:0', '-vf', f'setpts=N/({rate})/TB,{hold}']
-        share = (lambda done: on_progress(done if len(parts) == 1 else total*.6+done*.4)) if on_progress else None
-        _progress([*args, '-r', rate, *film_encoder(fps, total), *finish], total, share)
-    return output
+        share = (lambda done: on_progress(done if len(parts) == 1 else total*first+done*(1-first))) if on_progress else None
+        _progress([*args, '-r', rate, *film_encoder(fps, total, gpu), *finish], total, share)
 
 
 def replace_audio(video, audio, output):
