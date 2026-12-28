@@ -3,7 +3,9 @@ import math
 import os
 import re
 import subprocess
+from fractions import Fraction
 from pathlib import Path
+from functools import lru_cache
 
 WGP_ROOT = Path(__file__).resolve().parents[3]
 FFMPEG_DIR = WGP_ROOT / "ffmpeg_bins"
@@ -21,30 +23,95 @@ def _run(args):
     return proc
 
 
+@lru_cache(maxsize=1)
+def nvenc_available():
+    result=subprocess.run([FFMPEG,'-v','error','-f','lavfi','-i','color=s=64x64:d=0.05','-frames:v','1',
+                           '-c:v','h264_nvenc','-f','null','-'],capture_output=True,creationflags=NO_WINDOW)
+    return result.returncode==0
+
+
+def video_encoder(quality=18):
+    if nvenc_available():return ['-c:v','h264_nvenc','-preset','p4','-cq',str(quality),'-b:v','0','-pix_fmt','yuv420p']
+    return ['-c:v','libx264','-preset','veryfast','-crf',str(quality),'-pix_fmt','yuv420p']
+
+
+def stream_info(path):
+    result=_run([FFPROBE,'-v','error','-show_streams','-of','json',str(path)])
+    return json.loads(result.stdout)['streams']
+
+
+def compatible_streams(paths):
+    keys=('codec_type','codec_name','width','height','pix_fmt','time_base','sample_rate','channels','profile','level','r_frame_rate')
+    signatures=[[(tuple(s.get(k) for k in keys)) for s in stream_info(path) if s['codec_type'] in ('video','audio')] for path in paths]
+    return bool(signatures) and all(sig==signatures[0] for sig in signatures)
+
+
+def picture_stream(streams):
+    """The film itself, not the cover picture that some files carry as a second video."""
+    return next((s for s in streams if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")), None)
+
+
+def rotation(video):
+    turns = [d["rotation"] for d in video.get("side_data_list", []) if "rotation" in d] or [video.get("tags", {}).get("rotate", 0)]
+    try:
+        return round(float(turns[0])) % 360
+    except (TypeError, ValueError):
+        return 0
+
+
 def probe(path):
     proc = _run([FFPROBE, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)])
     data = json.loads(proc.stdout)
-    video = next((s for s in data["streams"] if s["codec_type"] == "video"), None)
+    video = picture_stream(data["streams"])
     if video is None:
-        raise RuntimeError("The file has no video stream.")
+        raise RuntimeError("В файле нет видео.")
     num, den = (video.get("avg_frame_rate") or "25/1").split("/")
     fps = float(num) / float(den) if float(den) else 25.0
+    nominal_num,nominal_den=(video.get('r_frame_rate') or '25/1').split('/')
+    # ffmpeg turns phone clips upright while decoding, so their sides are swapped too.
+    width, height = int(video["width"]), int(video["height"])
+    if rotation(video) % 180 == 90:
+        width, height = height, width
     return {
         "duration": float(data["format"].get("duration", 0.0)),
-        "width": int(video["width"]),
-        "height": int(video["height"]),
+        "width": width,
+        "height": height,
         "fps": round(fps, 3),
+        "nominal_fps":float(nominal_num)/max(1,float(nominal_den)),
         "has_audio": any(s["codec_type"] == "audio" for s in data["streams"]),
     }
+
+
+class VideoReader:
+    """Decode by timestamp into CFR frames, including variable-rate phone clips."""
+    def __init__(self,source,start,duration,fps,width,height):
+        self.width,self.height=width,height
+        args=[FFMPEG,'-hide_banner','-loglevel','error','-ss',str(start),'-i',str(source),'-an',
+              '-vf',f'fps={fps}','-t',str(duration),'-pix_fmt','bgr24','-f','rawvideo','pipe:1']
+        self.process=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,creationflags=NO_WINDOW)
+
+    def read(self):
+        import numpy as np
+        size=self.width*self.height*3
+        raw=self.process.stdout.read(size)
+        if len(raw)!=size:return False,None
+        return True,np.frombuffer(raw,dtype='uint8').reshape(self.height,self.width,3).copy()
+
+    def release(self):
+        self.process.stdout.close()
+        if self.process.poll() is None:
+            self.process.terminate()
+            self.process.wait(timeout=5)
+        self.process.stderr.close()
 
 
 def normalize(src, out_video, out_audio, max_height=480, has_audio=True, duration=0.0):
     scale = f"scale=-2:'min({max_height},ih)'"
     _run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
-          "-vf", scale, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+          "-vf", scale, *video_encoder(22),
           "-c:a", "aac", "-b:a", "160k", str(out_video)])
     if has_audio:
-        _run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-i", str(out_video), "-vn", "-ac", "1", "-ar", "16000",
+        _run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000",
               "-c:a", "pcm_s16le", str(out_audio)])
     else:
         _run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
@@ -94,46 +161,141 @@ def concat_clips(paths, out_mp4):
 def cut_clip(video, start, end, out_mp4, width, height):
     _run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", str(video),
           "-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1",
-          "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", str(out_mp4)])
+          "-an", *video_encoder(), str(out_mp4)])
     return out_mp4
 
 
-def assemble(video, parts, out_mp4):
-    """parts: ("original", start, end) for the untouched film, ("clip", path) for a generated scene.
+def original_sound(source, target, duration, rate, level):
+    """The film's sound in stereo from the first moment to the last. ffmpeg's own mono to stereo would be 3 dB quieter."""
+    channels = next((int(s.get('channels') or 2) for s in stream_info(source) if s['codec_type'] == 'audio'), 2)
+    stereo = 'pan=stereo|c0=c0|c1=c0,' if channels == 1 else ''
+    _run([FFMPEG, '-y', '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', str(source), '-map', '0:a:0',
+          '-af', f'{stereo}aresample={rate}:async=1:first_pts=0,volume={level},apad', '-t', f'{duration:.3f}', '-ac', '2', '-ar', str(rate), '-sample_fmt', 's16', str(target)])
+    return target
 
-    Every part is re-encoded to the same size and frame rate so that the concatenation is seamless.
-    """
+
+COMMON_RATES = (24000/1001, 24, 25, 30000/1001, 30, 50, 60000/1001, 60)
+
+
+def film_rate(info):
+    """The frame rate a television expects: 24.949 measured in a 25 fps file is 25. Returns (text for ffmpeg, number)."""
+    wanted = info.get('nominal_fps') or info['fps']
+    if not 5 <= wanted <= 121 or abs(wanted-info['fps']) > info['fps']*.05:
+        wanted = info['fps']
+    wanted = min(60, max(5, wanted))
+    near = min(COMMON_RATES, key=lambda rate: abs(rate-wanted))
+    rate = near if abs(near-wanted) < .02*wanted else wanted
+    exact = Fraction(rate).limit_denominator(1001)
+    if near == rate and near not in (24, 25, 30, 50, 60):
+        exact = Fraction(round(rate*1.001)*1000, 1001)
+    return f'{exact.numerator}/{exact.denominator}', float(exact)
+
+
+def film_size(width, height):
+    """Not above Full HD, sides divisible by two: every television and phone plays it."""
+    scale = min(1, 1920/max(width, height), 1088/min(width, height))
+    return tuple(max(2, round(side*scale/2)*2) for side in (width, height))
+
+
+def _progress(args, duration, on_progress):
+    """Run ffmpeg and report finished seconds; an exception in on_progress stops it."""
     import tempfile
-    listing = []
+    with tempfile.TemporaryFile('w+', encoding='utf-8', errors='replace') as complaints:
+        process = subprocess.Popen([FFMPEG, '-y', '-hide_banner', '-loglevel', 'error', '-nostdin', '-progress', 'pipe:1', '-nostats', *args],
+                                   stdout=subprocess.PIPE, stderr=complaints, text=True, encoding='utf-8', errors='replace', creationflags=NO_WINDOW)
+        try:
+            for line in process.stdout:
+                if m := re.match(r'out_time_us=(\d+)', line):
+                    if on_progress:
+                        on_progress(min(duration, int(m[1])/1e6))
+            process.wait()
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            process.stdout.close()
+        complaints.seek(0)
+        text = complaints.read().strip()
+    if process.returncode:
+        raise RuntimeError(text[-1500:] or 'ffmpeg не смог собрать фильм.')
+
+
+def film_encoder(fps, seconds=0, quality=20):
+    """H.264 that plays from a USB stick: a key frame every second makes rewinding work, the limited bitrate suits slow players.
+
+    A usual (FAT32) stick takes no file above 4 GB, so a long film gets a lower ceiling."""
+    gop = str(max(1, round(fps)))
+    ceiling = int(max(2500, min(20000, 3.8e9*8/1000/max(seconds, 1)-200)))
+    limits = ['-maxrate', f'{ceiling}k', '-bufsize', f'{ceiling}k', '-g', gop, '-bf', '2', '-profile:v', 'high', '-pix_fmt', 'yuv420p']
+    if nvenc_available():
+        return ['-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', str(quality), '-b:v', '0', '-forced-idr', '1', '-strict_gop', '1', *limits]
+    return ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', str(quality), '-keyint_min', gop, '-sc_threshold', '0', '-flags', '+cgop', *limits]
+
+
+def render_film(source, parts, audio, output, on_progress=None):
+    """The whole film in one pass with one continuous soundtrack, so picture and sound cannot drift apart.
+
+    parts: (start, end, replacement clip or None) covering the film without gaps."""
+    import tempfile
+    info = probe(source)
+    rate, fps = film_rate(info)
+    width, height = film_size(info['width'], info['height'])
+    total = parts[-1][1]
+    frames = max(1, round(total*fps))
+    fit = f'scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height},setsar=1,fps={rate}'
+    hold = 'tpad=stop=-1:stop_mode=clone'
+    sound = ['-map', '1:a:0', '-c:a', 'aac', '-profile:a', 'aac_low', '-b:a', '192k', '-ar', '48000', '-ac', '2']
+    colours = ['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709'] if min(width, height) >= 700 else []
+    finish = [*colours, *sound, '-frames:v', str(frames), '-t', f'{frames/fps:.6f}', '-map_metadata', '-1', '-map_chapters', '-1', '-sn', '-dn',
+              '-video_track_timescale', '90000', '-movflags', '+faststart', '-brand', 'mp42', str(output)]
+    picture = picture_stream(stream_info(source))['index']
     with tempfile.TemporaryDirectory() as tmp:
-        tmp_dir = Path(tmp)
-        info = probe(video)
-        size = f"{info['width']}x{info['height']}"
-        for index, part in enumerate(parts):
-            path = tmp_dir / f"{index:04d}.mp4"
-            crop = f"crop={info['width']}:{info['height']}"
-            common = ["-vf", f"scale={size}:force_original_aspect_ratio=increase,{crop},setsar=1",
-                      "-r", str(info["fps"]), "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]
-            if part[0] == "original":
-                _, start, end = part
-                _run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.3f}", "-to", f"{end:.3f}",
-                      "-i", str(video), *common, str(path)])
-            else:
-                _run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-i", str(part[1]), *common, str(path)])
-            listing.append(path)
-        joined = tmp_dir / "joined.mp4"
-        _concat(listing, tmp_dir / "parts.txt", joined)
-        if info["has_audio"]:
-            _run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-i", str(joined), "-i", str(video),
-                  "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "copy", "-shortest", str(out_mp4)])
+        if len(parts) == 1:
+            chosen = parts[0][2]
+            args = ['-i', str(chosen or source), '-i', str(audio), '-map', '0:v:0' if chosen else f'0:{picture}', '-vf', f'{fit},{hold},setpts=N/({rate})/TB']
         else:
-            joined.replace(out_mp4)
+            listing = []
+            for i, (start, end, clip) in enumerate(parts):  # exact frame numbers: rounding must not add up over a hundred scenes
+                count = round(end*fps)-round(start*fps)
+                if count < 1:
+                    continue
+                path = Path(tmp)/f'{i:04d}.mp4'
+                where = ['-i', str(clip), '-map', '0:v:0'] if clip else ['-ss', f'{round(start*fps)/fps:.6f}', '-i', str(source), '-map', f'0:{picture}']
+                _progress([*where, '-vf', f'{fit},{hold}', '-an', '-frames:v', str(count), *video_encoder(12), '-video_track_timescale', '90000', str(path)], end-start,
+                          (lambda done, start=start: on_progress((start+done)*.6)) if on_progress else None)
+                listing.append(path)
+            text = Path(tmp)/'parts.txt'
+            text.write_text(''.join(f"file '{path.as_posix()}'\n" for path in listing), encoding='utf-8')
+            args = ['-f', 'concat', '-safe', '0', '-i', str(text), '-i', str(audio), '-map', '0:v:0', '-vf', f'setpts=N/({rate})/TB,{hold}']
+        share = (lambda done: on_progress(done if len(parts) == 1 else total*.6+done*.4)) if on_progress else None
+        _progress([*args, '-r', rate, *film_encoder(fps, total), *finish], total, share)
+    return output
+
+
+def replace_audio(video, audio, output):
+    duration = probe(video)['duration']
+    _run([FFMPEG,'-y','-hide_banner','-loglevel','error','-i',str(video),'-i',str(audio),
+          '-map','0:v:0','-map','1:a:0','-c:v','copy','-c:a','aac','-b:a','192k','-af','apad',
+          '-t',str(duration),str(output)])
+    return output
+
+
+def fit_video_audio(video,audio,duration,output,fps):
+    actual = probe(video)['duration']
+    ratio = duration/max(.01,actual)
+    _run([FFMPEG,'-y','-hide_banner','-loglevel','error','-i',str(video),'-i',str(audio),
+          '-map','0:v:0','-map','1:a:0','-vf',f'setpts={ratio:.9f}*(PTS-STARTPTS)',
+          '-r',str(fps),*video_encoder(),
+          '-c:a','aac','-af','apad','-t',str(duration),str(output)])
+    return output
 
 
 def _concat(paths, list_file, out_mp4):
+    paths=[Path(path).resolve() for path in paths]
     list_file.write_text("".join(f"file '{p.as_posix()}'\n" for p in paths), encoding="utf-8")
+    copy=compatible_streams(paths)
     _run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(list_file),
-          "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", str(out_mp4)])
+          *(['-c','copy'] if copy else [*video_encoder(),'-c:a','aac']),'-movflags','+faststart', str(out_mp4)])
 
 
 def audio_duration(path):
@@ -142,10 +304,14 @@ def audio_duration(path):
 
 
 def atempo_to_fit(src, target_seconds, out_wav):
-    """Speed a voice line up or down, without changing its pitch, so that it fills the original line."""
+    """Fit a line to its slot; preserve natural speed when the line is shorter."""
     length = audio_duration(src)
     if length <= 0 or target_seconds <= 0:
         _run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src), "-c:a", "pcm_s16le", str(out_wav)])
+        return out_wav
+    if length <= target_seconds:
+        _run([FFMPEG,'-y','-hide_banner','-loglevel','error','-i',str(src),'-af','apad',
+              '-t',str(target_seconds),'-c:a','pcm_s16le',str(out_wav)])
         return out_wav
     tempos, ratio = [], max(0.1, length / target_seconds)
     value = ratio
@@ -161,25 +327,68 @@ def atempo_to_fit(src, target_seconds, out_wav):
     return out_wav
 
 
-def mix_lines(duration, items, out_wav, rate=24000):
-    """items: [(wav_path, start_seconds)] placed on a silent track of the given duration."""
-    length = f"{max(0.1, duration):.3f}"
-    if not items:
-        _run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-t", length,
-              "-i", f"anullsrc=r={rate}:cl=mono", "-c:a", "pcm_s16le", str(out_wav)])
-        return out_wav
-    args = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-t", length, "-i",
-            f"anullsrc=r={rate}:cl=mono"]
-    for path, _ in items:
-        args += ["-i", str(path)]
-    filters, labels = [], ["[0:a]"]
-    for index, (_, start) in enumerate(items, start=1):
-        delay = int(max(0, start) * 1000)
-        filters.append(f"[{index}:a]aresample={rate},adelay={delay}|{delay}[a{index}]")
-        labels.append(f"[a{index}]")
-    filters.append("".join(labels) + f"amix=inputs={len(labels)}:duration=first:normalize=0[out]")
-    args += ["-filter_complex", ";".join(filters), "-map", "[out]", "-c:a", "pcm_s16le", str(out_wav)]
-    _run(args)
+def _speech_bounds(src):
+    """Decoded audio with the first and last sample of its speech, or None for silence."""
+    import numpy as np
+    import soundfile as sf
+    audio,rate=sf.read(src,dtype='float32')
+    mono=audio.mean(axis=1) if audio.ndim>1 else audio
+    block=max(1,rate//50)
+    energy=np.array([np.sqrt(np.mean(mono[i:i+block]**2)) for i in range(0,len(mono),block)])
+    if not len(energy) or energy.max()<.001:return audio,rate,None
+    active=np.where(energy>max(.0005,float(energy.max())*.025))[0]
+    first=np.where(energy>float(energy.max())*.06)[0][0]  # a long breath before the first word would make the line late
+    start=max(0,first*block-round(rate*.06))
+    end=min(len(audio),(active[-1]+1)*block+round(rate*.08))
+    return audio,rate,(start,end)
+
+
+def speech_length(src,hollow=.0056):
+    """Seconds of speech. A take that is nearly silent (below -45 dB all along) says nothing and counts as zero."""
+    audio,rate,bounds=_speech_bounds(src)
+    if bounds is None:return 0.0
+    block=max(1,rate//50)
+    mono=audio.mean(axis=1) if audio.ndim>1 else audio
+    if max(float((mono[i:i+block]**2).mean())**.5 for i in range(bounds[0],bounds[1],block))<hollow:return 0.0
+    return (bounds[1]-bounds[0])/rate
+
+
+def fit_speech(src,target_seconds,out_wav):
+    """Remove codec prefill silence before changing the actual speaking rate."""
+    import soundfile as sf
+    audio,rate,bounds=_speech_bounds(src)
+    if bounds is None:raise RuntimeError('Синтезатор вернул тишину вместо речи.')
+    start,end=bounds
+    temporary=Path(out_wav).with_suffix('.trim.wav')
+    try:
+        sf.write(temporary,audio[start:end],rate,subtype='PCM_16')
+        return atempo_to_fit(temporary,target_seconds,out_wav)
+    finally:temporary.unlink(missing_ok=True)
+
+
+def mix_lines(duration, items, out_wav, rate=44100):
+    """items: [(wav_path, start_seconds)] placed on a silent track of the given duration.
+
+    Mixed in memory: a film has hundreds of lines, more than one Windows command line can hold.
+    """
+    import tempfile
+    import numpy as np
+    import soundfile as sf
+    track=np.zeros(max(1,round(max(.1,duration)*rate)),dtype='float32')
+    with tempfile.TemporaryDirectory() as tmp:
+        for path,start in items:
+            if sf.info(str(path)).samplerate!=rate:
+                converted=Path(tmp)/'line.wav'
+                _run([FFMPEG,'-y','-hide_banner','-loglevel','error','-i',str(path),'-ar',str(rate),'-ac','1','-c:a','pcm_s16le',str(converted)])
+                path=converted
+            line,_=sf.read(str(path),dtype='float32')
+            if line.ndim>1:line=line.mean(axis=1)
+            at=max(0,round(start*rate))
+            line=line[:max(0,len(track)-at)]
+            track[at:at+len(line)]+=line
+    peak=float(abs(track).max())
+    if peak>.99:track*=.99/peak
+    sf.write(str(out_wav),track,rate,subtype='PCM_16')
     return out_wav
 
 

@@ -1,8 +1,8 @@
 {
-  "name": "Scene Studio",
+  "name": "Translation Studio",
   "author": "local",
-  "version": "0.1.0",
-  "description": "Scene splitting, per-scene analysis (characters, language), subtitles and Russian translation. Scene replacement, voice and lip-sync come in later steps.",
+  "version": "1.2.0",
+  "description": "Дубляж видео в два шага: распознать и перевести, затем озвучить и собрать. Правка реплик в одной таблице, голоса из видео, синхронизация губ, замена персонажа.",
   "type": [
     "app"
   ],
