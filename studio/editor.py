@@ -64,9 +64,12 @@ def render(manifest=None):
                       if len(voices) > 1 and not key.startswith('MANUAL_') else '') + '</label>')
     out.append("<button type='button' class='sl-add' title='Если говорит кто-то ещё: добавьте его и отметьте его реплики'>+ Персонаж</button></div>")
 
+    open_lines = review.undecided(manifest)
     out.append("<div class='sl-bar'><span class='sl-tools'><select class='sl-filter' title='Какие реплики показать'><option value=''>Все реплики</option><option value='!'>Только отмеченные для проверки</option>"
                + ''.join(f"<option value='{escape(k)}'>{escape(v['name'])}</option>" for k, v in voices.items())
+               + ("<option value='~'>Заменённые DeepSeek</option>" if any(review.replaced(g, t) is not None for s in manifest.data['scenes'] for g, t in zip(s.get('segments', []), s.get('ru') or [])) else '')
                + "</select><input class='sl-search' type='search' placeholder='Найти слово'></span>"
+               + (f"<button type='button' class='sl-best' title='Во все неразобранные реплики встанет лучший по смыслу вариант DeepSeek. Реплики, которые вы написали сами, не изменятся. Любую замену можно вернуть.'>Поставить лучшие варианты: {open_lines}</button>" if open_lines else '') +
                "<span class='sl-picked' hidden><b></b> → назначить: <span class='sl-assign'></span><button type='button' class='sl-suggest' title='DeepSeek предложит по три варианта для отмеченных реплик'>Варианты перевода</button><button type='button' class='sl-unpick'>Снять отметки</button></span><span class='sl-state'></span></div>")
 
     out.append("<div class='sl-rows'>")
@@ -83,7 +86,7 @@ def render(manifest=None):
             text = str(texts[i] or '') if i < len(texts) else ''
             voice = voices.get(who, {})
             note = p.line_note(scene, segment, text, grammar.kind_of_name(voice.get('name', '')) or voice.get('kind', ''))
-            advice = review.current(segment, text)
+            advice, was = review.current(segment, text), review.replaced(segment, text)
             out.append(
                 f"<div class='sl-row' data-key='{key}' data-voice='{escape(who)}' data-start='{segment['start']}' data-end='{segment['end']}' data-take='{int(segment.get('tts_revision', 0))}' style='--who:{color.get(who, 'transparent')}'>"
                 f"<input type='checkbox' class='sl-pick' title='Отметить. С Shift отметится весь промежуток'>"
@@ -95,6 +98,7 @@ def render(manifest=None):
                 + (f"<div class='sl-advice'><div><b>{escape(review.KINDS.get(advice['kind'], ''))}.</b> {escape(advice['why'])}</div>"
                    + ''.join(f"<button type='button' class='sl-take' title='Поставить этот вариант; потом его можно поправить'>{escape(option)}</button>" for option in advice['options'])
                    + "<button type='button' class='sl-keep'>Оставить как есть</button></div>" if advice else '')
+                + (f"<div class='sl-was'>DeepSeek заменил. Было: «{escape(was)}» <button type='button' class='sl-back'>Вернуть</button></div>" if was is not None else '')
                 + (f"<div class='sl-dub'><button type='button' class='sl-play' data-audio='{escape(spoken)}'>▶ по-русски</button><button type='button' class='sl-again' title='Шаг 2 произнесёт эту реплику заново'>Новый дубль</button></div>" if spoken else '')
                 + '</div></div>')
     out.append('</div></div>')
@@ -191,6 +195,7 @@ def apply(manifest, payload):
         kind = action.get('type')
         if kind == 'text':
             texts[action['key']] = ' '.join(str(action.get('text') or '').split())
+            p.find_line(manifest, action['key'])[1]['by_user'] = texts[action['key']]
         elif kind == 'voice':
             assign(manifest, action['keys'], action['voice'])
             count = len(action['keys'])
@@ -219,6 +224,14 @@ def apply(manifest, payload):
             segment.pop('review', None)
             segment['review_ok'] = str((scene.get('ru') or [])[int(str(action['key']).split(':')[1])-1] or '').strip()
             words = 'Реплика оставлена как есть.'
+        elif kind == 'best':
+            count = review.take_best(manifest)
+            answer['redraw'] = True
+            words = f'Поставлено лучших вариантов: {count}. Прежний перевод виден под репликами. Шаг 2 соберёт фильм.' if count else 'Неразобранных вариантов нет.'
+        elif kind == 'back':
+            review.put_back(manifest, action['key'])
+            answer['redraw'] = True
+            words = 'Прежний перевод реплики возвращён.'
         elif kind == 'take':
             scene, segment = p.find_line(manifest, action['key'])
             if int(segment.get('tts_revision', 0)) < int(action['take']):
@@ -270,6 +283,8 @@ CSS = """
 .sl .sl-target textarea:focus { outline:2px solid var(--color-accent,#4a9eff); outline-offset:-1px; }
 .sl .sl-note { margin-top:3px; font-size:.88em; color:#c98a1b!important; } .sl .sl-advice { margin-top:5px; padding:7px 9px; display:flex; flex-direction:column; gap:5px; align-items:flex-start; border-left:3px solid #c98a1b; border-radius:0 6px 6px 0; background:color-mix(in srgb,#c98a1b 10%,transparent); font-size:.94em; }
 .sl .sl-take { padding:4px 10px; text-align:left; white-space:normal; border:1px solid var(--line); border-radius:8px; background:var(--input-background-fill); cursor:pointer; } .sl .sl-take:hover { border-color:var(--color-accent,#4a9eff); }
+.sl .sl-best { padding:5px 14px; font-weight:600; border:1px solid var(--color-accent,#4a9eff); border-radius:8px; background:color-mix(in srgb,var(--color-accent,#4a9eff) 14%,transparent); cursor:pointer; } .sl .sl-best:disabled { opacity:.5; }
+.sl-was { margin-top:3px; font-size:.88em; opacity:.8; } .sl .sl-back { padding:0 4px; border:0; background:transparent; text-decoration:underline; cursor:pointer; }
 .sl .sl-keep { padding:2px 4px; border:0; background:transparent; opacity:.75; text-decoration:underline; cursor:pointer; } .sl .sl-keep:hover { opacity:1; }
 .sl-dub { display:flex; gap:6px; margin-top:4px; font-size:.88em; } 
 @media (max-width:900px) { .sl-row { grid-template-columns:20px 92px 1fr; } .sl-source, .sl-target { grid-column:2/-1; } }

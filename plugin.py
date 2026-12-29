@@ -24,7 +24,7 @@ from .studio.acceleration import UncensoredTranslator
 from .studio.progress import Stage, Tracker, options, panel
 from .studio.diagnostics import record, LOG_PATH, CALL_ID
 
-PlugIn_Name = "Translation Studio 1.4.0"
+PlugIn_Name = "Translation Studio 1.5.0"
 PlugIn_Id = "SceneStudio"
 TABLE_HEADERS = ["Сцена", "Начало", "Конец", "Длит., с", "Язык", "Людей", "Персонажи", "Перевод", "Замена", "Голос", "Озвучка"]
 WHISPER_MODELS = ["medium", "large-v3", "base"]
@@ -34,6 +34,7 @@ PREVIEW_STYLE = """<style>
 #ss-video, #ss-result { min-width:0!important; }
 #ss-video video, #ss-result video { max-height:340px; width:100%; object-fit:contain; }
 #ss-main-actions button { min-height:52px; font-size:1.02em; }
+#ss-all button { min-height:60px; font-size:1.15em; }
 #ss-steps { display:flex; gap:8px; flex-wrap:wrap; margin:2px 0 6px; }
 #ss-steps .ss-step { flex:1 1 150px; padding:8px 12px; border:1px solid var(--border-color-primary,#444); border-radius:8px; background:var(--block-background-fill,#1b1f27); }
 #ss-steps .ss-step.done { border-color:#4caf50; }
@@ -160,7 +161,10 @@ def background_stage(manifest, later=False):
 def assemble_stage(manifest, lipsync=False):
     changed = lipsync or any(s.get("swapped_clip") for s in manifest.data["scenes"])
     probe, source = manifest.data["probe"], manifest.data.get("source")
-    source = source if source and Path(source).is_file() else manifest.data.get("video", "missing")
+    return film_stage(probe, source if source and Path(source).is_file() else manifest.data.get("video", "missing"), changed)
+
+
+def film_stage(probe, source, changed=False):
     if not changed and Path(source).is_file() and pipeline.ff.plays_everywhere(source, 60):
         way = "copy"
     else:
@@ -183,8 +187,45 @@ def plan_dub(manifest, ids, lipsync=False, engine=LIPSYNC_ENGINES[0]):
     return [*stages, assemble_stage(manifest, lipsync)]
 
 
+def translated(manifest):
+    return [s["id"] for s in manifest.data.get("scenes", []) if any(str(t).strip() for t in s.get("ru") or [])]
+
+
+def review_allowed():
+    """DeepSeek may be asked without another question: there is a key and the user's consent."""
+    return review.load_consent() and bool(review.load_key())
+
+
+def plan_all(manifest, video, whisper_model="medium", check=True, translator=None, redo=False, lipsync=False, engine=LIPSYNC_ENGINES[0], checked=None):
+    """Stages of «Сделать всё сразу»: step 1, DeepSeek, the best variants, step 2. A new film is estimated by its length."""
+    checked = review_allowed() if checked is None else checked
+    first = plan_prepare(manifest, video, whisper_model, check, translator, redo)
+    ids = [] if redo else translated(manifest)
+    lines = next(s.units for s in first if s.kind == "translate")
+    if ids:
+        unseen = len(review.unchecked(manifest))+lines
+        second = plan_dub(manifest, ids, lipsync, engine)
+        if lines or (checked and (unseen or review.undecided(manifest))):  # there will be something new to say
+            second = [Stage("tts", max(s.units, lines, 1), "omnivoice") if s.kind == "tts" and s.state == "cached" else s for s in second]
+    else:
+        probe = manifest.data.get("probe") or pipeline.ff.probe(video)
+        length, unseen, second = float(probe["duration"]), lines, [Stage("tts", lines, "omnivoice")]
+        if lipsync:
+            second.append(Stage("lipsync", length*.7) if engine.startswith("MuseTalk") else Stage("infinitetalk", max(1, round(length*.7/3.2))))
+        second.append(film_stage(probe, manifest.data.get("source") or video, lipsync))
+    known = {s.kind for s in second}
+    first = [s for s in first if s.kind not in known]  # step 2 knows better whether the background and the voices are ready
+    return [*first, *([Stage("advice", unseen, cached=not unseen)] if checked else []), *second]
+
+
 def seconds_left(stages):
     return sum(s.predicted()[0] for s in stages if s.state == "todo")
+
+
+def everything(manifest, video, recommended=False):
+    how = ("DeepSeek проверит перевод, лучшие варианты встанут сами, затем озвучка и готовый фильм." if review_allowed() else
+           "Перевод, озвучка и готовый фильм без остановок. Чтобы по пути перевод проверял DeepSeek, введите ключ и дайте согласие в разделе «Проверка перевода».")
+    return ("Сделать всё сразу", how+" Каждую реплику потом можно поправить.", seconds_left(plan_all(manifest, video)), recommended)
 
 
 def next_steps(video):
@@ -196,7 +237,7 @@ def next_steps(video):
     scenes = manifest.data.get("scenes", [])
     if not scenes:
         stages = plan_prepare(manifest, video)
-        steps = [("1 · Распознать и перевести", "Плагин найдёт речь, определит голоса и переведёт реплики. Потом перевод можно поправить.", seconds_left(stages), True)]
+        steps = [everything(manifest, video, True), ("1 · Распознать и перевести", "Если хотите сами просмотреть перевод до озвучки. Плагин найдёт речь, определит голоса и переведёт реплики.", seconds_left(stages), False)]
         if stages[0].units > 180:
             steps.append(("Сначала попробовать на фрагменте", "В разделе «Сцены и обрезка» оставьте 1–2 минуты: результат будет быстрее.", None, False))
         return steps
@@ -217,7 +258,8 @@ def next_steps(video):
     plain, synced = seconds_left(plan_dub(manifest, ids)), seconds_left(plan_dub(manifest, ids, True))
     film, open_questions = manifest.data.get("assembled"), review.undecided(manifest)
     if open_questions:
-        return [(f"Разберите варианты перевода: {open_questions}", "Они под репликами; фильтр «Только отмеченные для проверки» покажет только нужные. Выберите вариант, впишите свой или оставьте как есть.", None, True),
+        return [(f"Разберите варианты перевода: {open_questions}", "Они под репликами; фильтр «Только отмеченные для проверки» покажет только нужные. Некогда — нажмите над таблицей «Поставить лучшие варианты».", None, True),
+                ("Сделать всё сразу", "Лучшие варианты встанут сами, затем озвучка и готовый фильм.", seconds_left(plan_all(manifest, video)), False),
                 ("2 · Озвучить и собрать видео", "Можно и сейчас: неразобранные реплики прозвучат со старым переводом. Запишутся только изменённые.", plain, False)]
     if film and Path(film).is_file():
         steps = [("Посмотрите фильм", "Он в окне результата вверху страницы и в папке outputs.", None, not rushed)]
@@ -232,6 +274,8 @@ def next_steps(video):
     steps = [] if again else [("Проверьте перевод в таблице", check, None, True)]
     if not again and not manifest.data.get("reviewed"):
         steps.append(("Проверить перевод нейросетью", "DeepSeek найдёт реплики, где теряется смысл или шутка, и предложит варианты. Раздел «Проверка перевода» под таблицей.", None, False))
+    if not again and review_allowed() and review.unchecked(manifest):
+        steps.append(everything(manifest, video))
     steps.append(("2 · Озвучить и собрать видео", "Заново запишутся только изменённые реплики." if again else "Русская речь голосами из видео, затем сборка фильма.", plain, again))
     steps.append(("То же с синхронизацией губ", "Включите «Синхронизировать губы» перед шагом 2.", synced, False))
     if not again:
@@ -328,8 +372,10 @@ class SceneStudioPlugin(WAN2GPPlugin):
                 result_video = gr.Video(label='Результат', height=360, interactive=False)
                 saved_project = gr.Dropdown(choices=pipeline.project_choices(), value=None, label='Продолжить сохранённый проект')
         lipsync_on = gr.Checkbox(value=False, label='Синхронизировать губы', info='Шаг 2 займёт заметно больше времени.')
+        with gr.Row(elem_id="ss-all"):
+            all_btn = gr.Button("Сделать всё сразу", variant="primary", scale=1)
         with gr.Row(elem_id="ss-main-actions"):
-            prepare_btn = gr.Button("1 · Распознать и перевести", variant="primary", scale=3)
+            prepare_btn = gr.Button("1 · Распознать и перевести", variant="secondary", scale=3)
             dub_btn = gr.Button("2 · Озвучить и собрать видео", variant="secondary", scale=3)
             cancel_btn = gr.Button("Остановить", variant="stop", scale=1)
         live = gr.HTML(value=self.idle_panel(None), padding=False, elem_id="ss-live")
@@ -346,10 +392,10 @@ class SceneStudioPlugin(WAN2GPPlugin):
         asked = gr.Textbox('', elem_id='ss-ask', elem_classes='ss-hidden', container=False, show_label=False)
         suggest_btn = gr.Button('Варианты перевода', elem_id='ss-ask-go', elem_classes='ss-hidden')
         with gr.Accordion('Проверка перевода', open=False) as review_box:
-            gr.Markdown('DeepSeek прочитает перевод и отметит реплики, где под вопросом смысл, время, род или шутка. Под каждой появятся варианты: нажмите подходящий, поправьте его или оставьте как есть. '
+            gr.Markdown('DeepSeek прочитает перевод и отметит реплики, где под вопросом смысл, время, род или шутка. Под каждой появятся варианты: нажмите подходящий, поправьте его или оставьте как есть. Кнопка «Поставить лучшие варианты» над таблицей выберет за вас. '
                         'Чтобы получить варианты только для некоторых реплик, отметьте их в таблице слева и нажмите там «Варианты перевода».\n\n'
                         '**Что уходит в интернет:** название видео, реплики, имена персонажей и перевод. Видео и звук остаются на компьютере. Услуга платная, по вашему ключу; для ролика на 10 минут это обычно до нескольких центов.')
-            consent = gr.Checkbox(value=False, label='Разрешаю отправить текст этого видео в DeepSeek')
+            consent = gr.Checkbox(value=review.load_consent(), label='Разрешаю отправлять текст моих видео в DeepSeek', info='Запоминается для всех видео. С галочкой DeepSeek проверяет перевод и при «Сделать всё сразу».')
             review_btn = gr.Button('Проверить весь перевод')
             with gr.Row():
                 review_key = gr.Textbox('', type='password', label='Ключ DeepSeek', placeholder='sk-…', info=self.key_state(), scale=4)
@@ -413,7 +459,7 @@ class SceneStudioPlugin(WAN2GPPlugin):
             log_file = gr.File(label='Журнал для диагностики', interactive=False, visible=False)
 
         outputs = [table, selected, status]
-        dashboard_outputs = [dashboard, prepare_btn, dub_btn]
+        dashboard_outputs = [dashboard, prepare_btn, dub_btn, all_btn]
 
         def noted(fn, index=0):
             """Show the text answer of a small action in the panel, next to what can be done now."""
@@ -455,6 +501,7 @@ class SceneStudioPlugin(WAN2GPPlugin):
         root = gr.context.Context.root_block
         if root is not None:
             refresh(root.load(fn=self.follow, outputs=[video, live], show_progress='hidden', concurrency_limit=None))
+            root.load(fn=review.load_consent, outputs=consent, show_progress='hidden', queue=False)
 
         def button_event(button, label, fn, inputs, fn_outputs, status_index):
             """Run a task: its panel and the button caption follow the progress."""
@@ -521,10 +568,13 @@ class SceneStudioPlugin(WAN2GPPlugin):
         refresh(trim_btn.click(fn=self.run_trim, inputs=[video,trim_start,trim_end], outputs=[video,source_info,trim_btn], show_progress='hidden', concurrency_limit=None))
         button_event(prepare_btn, "Распознавание и перевод", self.run_prepare, [video, state, whisper_model, threshold, review_asr, speaker_count, translator_mode, redo_all], outputs, 2)
         prepare_btn.click(fn=lambda: False, outputs=[redo_all], show_progress='hidden', queue=False)  # it applies to one run
+        button_event(all_btn, "Весь фильм", self.run_all, [video, edits, state, whisper_model, threshold, review_asr, speaker_count, translator_mode, redo_all, consent, lipsync_on, lipsync_engine, lipsync_face, resolution, lipsync_steps, original_voice], outputs, 2)
+        all_btn.click(fn=lambda: False, outputs=[redo_all], show_progress='hidden', queue=False)
         button_event(dub_btn, "Озвучка", self.run_dub, [video, selected, edits, state, speaker_count, lipsync_on, lipsync_engine, lipsync_face, resolution, lipsync_steps, original_voice], outputs, 2)
         button_event(find_voices_btn, 'Поиск голосов', self.run_find_voices, [video,speaker_count,state], outputs, 2)
-        save_key_btn.click(fn=self.save_review_key, inputs=review_key, outputs=review_key, queue=False, show_progress='hidden', api_name=False)
-        video.change(fn=lambda: False, outputs=consent, queue=False)  # the consent is for one video
+        for event in (save_key_btn.click(fn=self.save_review_key, inputs=review_key, outputs=review_key, queue=False, show_progress='hidden', api_name=False),
+                      consent.input(fn=self.keep_consent, inputs=consent, queue=False, show_progress='hidden')):
+            event.then(fn=ready(self.idle_panel), inputs=video, outputs=live, queue=False)  # the advice depends on both
         nobody = gr.State('')
         button_event(review_btn, 'Проверка перевода', self.run_review, [video, nobody, consent], outputs, 2)
         suggest_btn.click(fn=lambda allowed: gr.update() if allowed and review.load_key() else gr.update(open=True), inputs=consent, outputs=review_box, queue=False)
@@ -651,7 +701,8 @@ class SceneStudioPlugin(WAN2GPPlugin):
             steps = []
         def look(number):  # only the button that is useful now stands out
             return gr.update(variant='primary' if any(s.startswith(f'{number} ·') for s in steps) else 'secondary')
-        return dashboard_html(video), look(1), look(2)
+        whole = any(s.startswith('Сделать всё') for s in steps) and any(s.startswith('1 ·') for s in steps)  # nothing is done yet
+        return dashboard_html(video), gr.update(variant='secondary') if whole else look(1), look(2), gr.update(variant='primary' if whole or not video else 'secondary')
 
     @staticmethod
     def refresh_preview(video):
@@ -664,7 +715,7 @@ class SceneStudioPlugin(WAN2GPPlugin):
 
     def edit_lines(self, video, payload):
         """Autosave of the table. The page repeats a change until it is answered."""
-        skip = [gr.skip()]*6
+        skip = [gr.skip()]*7
         try:
             number = json.loads(payload or '{}').get('n')
         except ValueError:
@@ -887,52 +938,7 @@ class SceneStudioPlugin(WAN2GPPlugin):
         stages = plan_prepare(manifest, video, whisper_model, review, translator, bool(redo_all))
 
         def work(log):
-            if not manifest.done('normalize'):
-                log.stage('normalize')
-            pipeline.stage_normalize(manifest, video, log)
-            with self._gpu(state, log):
-                if not manifest.done('transcribe'):
-                    log.stage('asr')
-                    run_worker('asr_worker.py', folder, log, extra=['--size', whisper_model])
-                    if review and whisper_model != 'large-v3':
-                        log.stage('review')
-                        try:
-                            run_worker('asr_worker.py', folder, log, extra=['--review'])
-                        except pipeline.TaskCancelled:
-                            raise
-                        except RuntimeError as exc:  # an improvement, not a requirement
-                            log(f'Перепроверка речи пропущена: {exc}')
-                current = pipeline.Manifest(folder)
-                if not current.done('scenes'):
-                    log.stage('scenes')
-                pipeline.stage_scenes(current, float(threshold), log)
-                ids = [s['id'] for s in current.data['scenes'] if s.get('segments')]
-                if not ids:
-                    log('Речь не найдена.')
-                    log.skip('background')
-                    log.skip('voices')
-                    log.skip('translate')
-                    return
-                redo = bool(redo_all) and any(any(s.get('ru') or []) for s in current.data['scenes'])
-                waiting = lambda: sum(len(s.get('segments', [])) if redo else pipeline.untranslated(s) for s in current.data['scenes'])
-                log.resize('translate', waiting())
-                # Speakers come first: lines shared by two people can still be split before the translation.
-                if not current.done('original_voices') and not any(any(s.get('ru', [])) for s in current.data['scenes']):
-                    self._background(current, state, log, claimed=True)
-                    log.stage('voices')
-                    try:
-                        pipeline.stage_original_voices(current, log, voice_count(speaker_count))
-                    except pipeline.TaskCancelled:
-                        raise
-                    except RuntimeError as exc:
-                        log(f'Голоса пока не определены: {exc}')
-                else:
-                    log.skip('background')
-                missing = waiting()
-                if missing:
-                    log.stage('translate', units=missing)
-                log(f'Перевожу: {translator_mode}.')
-                run_worker('translation_worker.py', folder, log, extra=['--model', translator, '--scenes', ','.join(map(str, ids)), *(['--redo', 'all'] if redo else [])])
+            self._prepare(folder, video, state, log, whisper_model, threshold, review, speaker_count, translator_mode, redo_all)
 
         def message():
             rows = pipeline.editor_rows(pipeline.Manifest(folder))
@@ -943,6 +949,55 @@ class SceneStudioPlugin(WAN2GPPlugin):
             voices = editor.summary(pipeline.Manifest(folder))
             return (f'Голосов в видео: {voices}. ' if voices else '') + f'Переведено реплик: {done}' + (f' из {len(rows)}.' if done < len(rows) else '.') + (f' Стоит проверить: {doubtful}.' if doubtful else '')
         yield from self._task(folder, 'Шаг 1', stages, work, message, select_all=not manifest.done('scenes'))
+
+    def _prepare(self, folder, video, state, log, whisper_model, threshold, review, speaker_count, translator_mode, redo_all):
+        manifest, translator = pipeline.Manifest(folder), TRANSLATORS.get(translator_mode, 'nllb')
+        if not manifest.done('normalize'):
+            log.stage('normalize')
+        pipeline.stage_normalize(manifest, video, log)
+        with self._gpu(state, log):
+            if not manifest.done('transcribe'):
+                log.stage('asr')
+                run_worker('asr_worker.py', folder, log, extra=['--size', whisper_model])
+                if review and whisper_model != 'large-v3':
+                    log.stage('review')
+                    try:
+                        run_worker('asr_worker.py', folder, log, extra=['--review'])
+                    except pipeline.TaskCancelled:
+                        raise
+                    except RuntimeError as exc:  # an improvement, not a requirement
+                        log(f'Перепроверка речи пропущена: {exc}')
+            current = pipeline.Manifest(folder)
+            if not current.done('scenes'):
+                log.stage('scenes')
+            pipeline.stage_scenes(current, float(threshold), log)
+            ids = [s['id'] for s in current.data['scenes'] if s.get('segments')]
+            if not ids:
+                log('Речь не найдена.')
+                log.skip('background')
+                log.skip('voices')
+                log.skip('translate')
+                return
+            redo = bool(redo_all) and any(any(s.get('ru') or []) for s in current.data['scenes'])
+            waiting = lambda: sum(len(s.get('segments', [])) if redo else pipeline.untranslated(s) for s in current.data['scenes'])
+            log.resize('translate', waiting())
+            # Speakers come first: lines shared by two people can still be split before the translation.
+            if not current.done('original_voices') and not any(any(s.get('ru', [])) for s in current.data['scenes']):
+                self._background(current, state, log, claimed=True)
+                log.stage('voices')
+                try:
+                    pipeline.stage_original_voices(current, log, voice_count(speaker_count))
+                except pipeline.TaskCancelled:
+                    raise
+                except RuntimeError as exc:
+                    log(f'Голоса пока не определены: {exc}')
+            else:
+                log.skip('background')
+            missing = waiting()
+            if missing:
+                log.stage('translate', units=missing)
+            log(f'Перевожу: {translator_mode}.')
+            run_worker('translation_worker.py', folder, log, extra=['--model', translator, '--scenes', ','.join(map(str, ids)), *(['--redo', 'all'] if redo else [])])
 
     def _background(self, manifest, state, log, claimed=False):
         """Separate voices from music and noises once per film. Without it the film is still made, with a quieter original under the lines."""
@@ -959,14 +1014,23 @@ class SceneStudioPlugin(WAN2GPPlugin):
             record('background', 'error', error=str(exc))
             log(f'Не удалось отделить голоса от фона: {exc}')
 
+    @staticmethod
+    def _last_edits(manifest, edits):
+        """A change made in the table just before the click."""
+        try:
+            editor.apply(manifest, edits)
+        except (ValueError, KeyError, StopIteration, IndexError, TypeError) as exc:
+            raise gr.Error(str(exc) if isinstance(exc, ValueError) else 'Последняя правка в таблице не сохранилась. Повторите её.')
+
+    @staticmethod
+    def _title(manifest, video):
+        return Path(manifest.data.get('source') or video).stem
+
     def run_dub(self, video, selected, edits, state, speaker_count=COUNT_VOICES, lipsync=False, engine=LIPSYNC_ENGINES[0],
                 face='Основное лицо', resolution=list(pipeline.VIDEO_RESOLUTIONS)[1], lipsync_steps=12, original_voice=''):
         """Step 2: speech, optional lip sync and the film. Only changed lines are spoken again."""
         folder, manifest = self._open(video)
-        try:
-            editor.apply(manifest, edits)  # a change made just before the click
-        except (ValueError, KeyError, StopIteration, IndexError, TypeError) as exc:
-            raise gr.Error(str(exc) if isinstance(exc, ValueError) else 'Последняя правка в таблице не сохранилась. Повторите её.')
+        self._last_edits(manifest, edits)
         chosen = parse_choices(selected)
         ids = [s['id'] for s in manifest.data['scenes'] if any(str(x).strip() for x in s.get('ru', [])) and (not chosen or s['id'] in chosen)]
         if not ids:
@@ -974,39 +1038,92 @@ class SceneStudioPlugin(WAN2GPPlugin):
         self._keep(manifest, original_voice)
 
         stages = plan_dub(manifest, ids, bool(lipsync), engine)
-        spoken = next(s for s in stages if s.kind == 'tts')
-        synced = next((s for s in stages if s.kind in ('lipsync', 'infinitetalk')), None)
 
         def work(log):
-            current = pipeline.Manifest(folder)
-            self._background(current, state, log)
-            if needs_voices(current, ids):
-                log.stage('voices')
-                with self._gpu(state, log):
-                    pipeline.stage_original_voices(current, log, voice_count(speaker_count))
-            if not spoken.state == 'cached':
-                log.stage('tts')
-                with self._gpu(state, log):
-                    pipeline.stage_voice(current, ids, log)
-            else:
+            self._dub(folder, state, log, ids, speaker_count, lipsync, engine, face, resolution, lipsync_steps)
+
+        yield from self._task(folder, 'Шаг 2', stages, work, lambda: self._film_words(folder))
+
+    @staticmethod
+    def _film_words(folder):
+        current = pipeline.Manifest(folder)
+        rushed = sum('Слишком длинно' in row[5] for row in pipeline.editor_rows(current))
+        return f"Готовый фильм: {current.data['assembled']}" + (f'\nРеплик, которые звучат слишком быстро: {rushed}.' if rushed else '') + voice_warning(current)
+
+    def _dub(self, folder, state, log, ids, speaker_count, lipsync, engine, face, resolution, lipsync_steps):
+        current = pipeline.Manifest(folder)
+        plan = {s.kind: s for s in plan_dub(current, ids, bool(lipsync), engine)}
+        self._background(current, state, log)
+        if needs_voices(current, ids):
+            log.stage('voices')
+            with self._gpu(state, log):
+                pipeline.stage_original_voices(current, log, voice_count(speaker_count))
+        if plan['tts'].state != 'cached':
+            log.stage('tts', units=plan['tts'].units, parts=plan['tts'].parts)
+            with self._gpu(state, log):
                 pipeline.stage_voice(current, ids, log)
-            if lipsync:
-                fast = engine.startswith('MuseTalk')
-                if synced.state != 'cached':
-                    log.stage(synced.kind)
-                if fast:
-                    with self._gpu(state, log):
-                        pipeline.stage_fast_lipsync(current, ids, log, FACE_CHOICES[face])
-                else:
-                    pipeline.stage_lipsync(current, self.api_session, ids, resolution, int(lipsync_steps), log)
-            log.stage('assemble')
-            pipeline.stage_assemble(current, log, use_lipsync=bool(lipsync))
+        else:
+            log.skip('tts')
+            pipeline.stage_voice(current, ids, log)
+        if lipsync:
+            fast = engine.startswith('MuseTalk')
+            synced = plan['lipsync' if fast else 'infinitetalk']
+            if synced.state != 'cached':
+                log.stage(synced.kind, units=synced.units, parts=synced.parts)
+            else:
+                log.skip(synced.kind)
+            if fast:
+                with self._gpu(state, log):
+                    pipeline.stage_fast_lipsync(current, ids, log, FACE_CHOICES[face])
+            else:
+                pipeline.stage_lipsync(current, self.api_session, ids, resolution, int(lipsync_steps), log)
+        log.stage('assemble', units=plan['assemble'].units, variant=plan['assemble'].variant)
+        pipeline.stage_assemble(current, log, use_lipsync=bool(lipsync))
+
+    def run_all(self, video, edits, state, whisper_model, threshold, review_asr, speaker_count, translator_mode=DEFAULT_TRANSLATOR, redo_all=False, consent=False,
+                lipsync=False, engine=LIPSYNC_ENGINES[0], face='Основное лицо', resolution=list(pipeline.VIDEO_RESOLUTIONS)[1], lipsync_steps=12, original_voice=''):
+        """From a video to a dubbed film without stops. What is ready is not repeated, what the user has written is not changed."""
+        folder, manifest = self._open(video)
+        if manifest.done('scenes'):
+            self._last_edits(manifest, edits)
+        asked = bool(consent) and bool(review.load_key())
+        stages = plan_all(manifest, video, whisper_model, review_asr, TRANSLATORS.get(translator_mode, 'nllb'), bool(redo_all), bool(lipsync), engine, asked)
+        notes = []
+
+        def work(log):
+            self._prepare(folder, video, state, log, whisper_model, threshold, review_asr, speaker_count, translator_mode, redo_all)
+            current = pipeline.Manifest(folder)
+            if not translated(current):
+                notes.append('Речь в видео не найдена, поэтому фильм не собран.')
+                for kind in ('advice', 'tts', 'lipsync', 'infinitetalk', 'assemble'):
+                    log.skip(kind)
+                return
+            self._keep(current, original_voice)
+            unseen = len(review.unchecked(current))
+            if asked and unseen:
+                log.stage('advice', units=unseen)
+                try:
+                    run_worker('review_worker.py', folder, log, extra=['--title', self._title(current, video), '--fresh'], timeout=1500)
+                except pipeline.TaskCancelled:
+                    raise
+                except RuntimeError as exc:  # the film is more important than the check
+                    pipeline.check_cancelled()
+                    notes.append(f'Проверка DeepSeek не удалась: {exc}')
+                    log(notes[-1])
+            else:
+                log.skip('advice')
+            current = pipeline.Manifest(folder)
+            if count := review.take_best(current):
+                notes.append(f'DeepSeek улучшил реплик: {count}. Прежний перевод виден под ними, его можно вернуть.')
+                log(notes[-1])
+            if not asked:
+                notes.append('Перевод не проверялся в DeepSeek: нет ключа или согласия в разделе «Проверка перевода».')
+            self._dub(folder, state, log, translated(current), speaker_count, lipsync, engine, face, resolution, lipsync_steps)
 
         def message():
-            current = pipeline.Manifest(folder)
-            rushed = sum('Слишком длинно' in row[5] for row in pipeline.editor_rows(current))
-            return f"Готовый фильм: {current.data['assembled']}" + (f'\nРеплик, которые звучат слишком быстро: {rushed}.' if rushed else '') + voice_warning(current)
-        yield from self._task(folder, 'Шаг 2', stages, work, message)
+            ready = pipeline.Manifest(folder).data.get('assembled')
+            return '\n'.join([*([self._film_words(folder)] if ready else []), *notes])
+        yield from self._task(folder, 'Весь фильм', stages, work, message, select_all=True)
 
     def run_find_voices(self, video, count, state):
         folder, manifest = self._open(video)
@@ -1024,6 +1141,14 @@ class SceneStudioPlugin(WAN2GPPlugin):
     def key_state():
         return 'Ключ сохранён. Новый заменит его, пустое поле удалит.' if review.load_key() else 'Создаётся на platform.deepseek.com. Хранится в диспетчере учётных данных Windows, не в настройках WanGP.'
 
+    @staticmethod
+    def keep_consent(value):
+        try:
+            review.save_consent(value)
+        except OSError as exc:
+            record('review_consent', 'error', error=str(exc))
+            gr.Warning('Не удалось запомнить согласие. Оно действует до закрытия страницы.')
+
     def save_review_key(self, value):
         try:
             gr.Info(review.save_key(value))
@@ -1039,12 +1164,12 @@ class SceneStudioPlugin(WAN2GPPlugin):
         if not review.load_key():
             raise gr.Error('Введите ключ DeepSeek в разделе «Проверка перевода» под таблицей.')
         if not consent:
-            raise gr.Error('Разрешите отправить текст этого видео: галочка в разделе «Проверка перевода» под таблицей.')
+            raise gr.Error('Разрешите отправлять текст в DeepSeek: галочка в разделе «Проверка перевода» под таблицей.')
         keys = [key for key in str(keys or '').split(',') if key]
 
         def work(log):
             log.stage('advice')
-            run_worker('review_worker.py', folder, log, extra=['--title', Path(manifest.data.get('source') or video).stem, '--keys', ','.join(keys)], timeout=1500)
+            run_worker('review_worker.py', folder, log, extra=['--title', self._title(manifest, video), '--keys', ','.join(keys)], timeout=1500)
         yield from self._task(folder, 'Проверка перевода', [Stage('advice', len(keys) or len(lines))], work, lambda: review.summary(pipeline.Manifest(folder)))
 
     def run_preview_lipsync(self, video, state, face):

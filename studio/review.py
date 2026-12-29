@@ -6,11 +6,13 @@ import json
 import os
 import re
 import time
+from pathlib import Path
 
 from . import grammar
 
 URL, MODEL = 'https://api.deepseek.com/chat/completions', 'deepseek-flash'
 SECRET = 'translation_studio_deepseek'
+SETTINGS = Path(__file__).resolve().parents[1]/'user_settings.json'  # not in outputs: people clean that folder
 BATCH, AROUND = 25, 30  # lines in one question, neighbours on each side for the sense
 KINDS = {'смысл': 'Смысл', 'время': 'Время, лицо или род', 'калька': 'Так не говорят', 'шутка': 'Шутка или игра слов', 'имя': 'Имя или термин', 'варианты': 'Варианты'}
 
@@ -23,10 +25,11 @@ kind — одно из: «смысл» (перевод неверен или н�
 - не длиннее указанного числа знаков: столько актёр успеет сказать;
 - кириллицей; латиницей только названия, которые так и пишут; род глаголов — по говорящему;
 - непереводимую игру слов замени русской шуткой с тем же эффектом;
-- грубость и откровенность оригинала передавай той же силы, не смягчай.
+- грубость и откровенность оригинала передавай той же силы, не смягчай;
+- первым ставь лучший вариант: самый верный по смыслу и при этом живой. Его могут взять не глядя, поэтому первые варианты соседних реплик должны складываться в связную речь.
 Ответь только JSON: {{"lines":[{{"n":12,"kind":"шутка","why":"в чём дело, до 15 слов, по-русски","options":["вариант","другой вариант"]}}]}}.'''
 FIND = '''Найди только реплики, которые нельзя озвучивать в таком виде. Хорошие и сносные пропускай, их обычно большинство; не придирайся к мелочам и вкусу. Для каждой найденной предложи два-три разных варианта. Если всё хорошо, ответь {"lines":[]}.'''
-SUGGEST = '''Для каждой из указанных реплик предложи три разных варианта: точный, самый живой и вольный (адаптация шутки или образа). В why скажи, что в оригинале трудно передать или что не так с черновиком.'''
+SUGGEST = '''Для каждой из указанных реплик предложи три разных варианта: лучший, поближе к оригиналу и повольнее (адаптация шутки или образа). В why скажи, что в оригинале трудно передать или что не так с черновиком.'''
 
 
 class ReviewError(RuntimeError):
@@ -64,6 +67,20 @@ def save_key(value):
     return 'Ключ DeepSeek сохранён.' if value else 'Ключ DeepSeek удалён.'
 
 
+def load_consent():
+    """The user has allowed once and for all to send the text of his videos."""
+    try:
+        return json.loads(SETTINGS.read_text(encoding='utf-8')).get('deepseek_consent') is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def save_consent(value):
+    temporary = SETTINGS.with_suffix('.tmp')
+    temporary.write_text(json.dumps({'deepseek_consent': bool(value)}), encoding='utf-8')
+    os.replace(temporary, SETTINGS)
+
+
 # ---- lines ----
 
 def lines_of(manifest):
@@ -89,6 +106,57 @@ def current(segment, text):
 def undecided(manifest):
     """Lines whose variants still wait for the user."""
     return sum(bool(current(g, t)) for s in manifest.data['scenes'] for g, t in zip(s.get('segments', []), s.get('ru') or []))
+
+
+def replaced(segment, text):
+    """What stood here before the best variant was put in automatically."""
+    auto = segment.get('auto')
+    return auto['was'] if auto and auto.get('now') == str(text or '').strip() else None
+
+
+def unchecked(manifest):
+    """Positions of lines DeepSeek has not seen in their present wording; what the user wrote himself needs no check."""
+    return [i for i, line in enumerate(lines_of(manifest)) if line['ru'] and line['ru'] not in [line['segment'].get(k) for k in ('review_ok', 'review_seen', 'by_user')]]
+
+
+def take_best(manifest):
+    """Put the best variant into every undecided line, except those the user has written himself. Returns how many."""
+    from . import pipeline as p
+    chosen = {}
+    for line in lines_of(manifest):
+        found = current(line['segment'], line['ru'])
+        if found and line['segment'].get('by_user') != line['ru']:
+            room = _room(line)*1.2  # DeepSeek puts the best first; a much too long one would sound rushed
+            chosen[line['key']] = (line, next((o for o in found['options'] if len(o) <= room), found['options'][0]))
+    if not chosen:
+        return 0
+    rows = p.translation_rows(manifest)
+    for row in rows:
+        if picked := chosen.get(f'{int(row[0][1:])}:{row[1]}'):
+            row[5] = picked[1]
+    p.save_translation(manifest, rows, p.translation_revision(manifest))
+    for line, text in chosen.values():
+        line['segment'].pop('review', None)
+        line['segment'].update(auto=dict(was=line['ru'], now=text), review_seen=text)
+    manifest.save()
+    return len(chosen)
+
+
+def put_back(manifest, key):
+    """The user prefers what was there before the automatic choice."""
+    from . import pipeline as p
+    _, segment = p.find_line(manifest, key)
+    was = (segment.pop('auto', None) or {}).get('was')
+    if was is None:
+        return False
+    rows = p.translation_rows(manifest)
+    for row in rows:
+        if f'{int(row[0][1:])}:{row[1]}' == key:
+            row[5] = was
+    segment['review_ok'] = was
+    p.save_translation(manifest, rows, p.translation_revision(manifest))
+    manifest.save()
+    return True
 
 
 def quick(source, text, kind=''):
@@ -185,12 +253,18 @@ def ask(messages, key, send=None, wait=time.sleep):
     raise ReviewError(problem)
 
 
-def check(manifest, title, keys, key, log, ask=ask, workers=4):
-    """keys: lines to suggest variants for; empty: look for doubtful lines in the whole translation. Saves after every answer."""
+def check(manifest, title, keys, key, log, ask=ask, workers=4, fresh=False):
+    """keys: lines to suggest variants for; empty: look for doubtful lines in the whole translation. Saves after every answer.
+
+    fresh: only lines DeepSeek has not seen yet, so that a repeated «Сделать всё сразу» is not paid for twice."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
     lines = lines_of(manifest)
     suggest = bool(keys)
     chosen = [i for i, line in enumerate(lines) if (line['key'] in keys if suggest else line['ru'] and line['segment'].get('review_ok') != line['ru'])]
+    if fresh:
+        chosen = unchecked(manifest)
+        if not chosen:
+            return manifest.data.get('reviewed')
     if not chosen:
         raise ReviewError('Проверять нечего: перевода ещё нет или все реплики вы уже подтвердили.')
     size = 10 if suggest else BATCH
@@ -227,6 +301,7 @@ def check(manifest, title, keys, key, log, ask=ask, workers=4):
             else:
                 for i in group:
                     lines[i]['segment'].pop('review', None)
+                    lines[i]['segment']['review_seen'] = lines[i]['ru']
                     if i in answer:
                         lines[i]['segment']['review'] = answer[i]
                         found += 1
@@ -244,7 +319,7 @@ def summary(manifest):
     if last.get('suggest'):
         text = f'Варианты готовы для реплик: {last.get("found", 0)}. Они под переводом: нажмите подходящий или впишите свой.'
     elif last.get('found'):
-        text = f'Под вопросом реплик: {last["found"]} из {last["checked"]}. Варианты под переводом: нажмите подходящий, впишите свой или оставьте как есть.'
+        text = f'Под вопросом реплик: {last["found"]} из {last["checked"]}. Варианты под переводом: нажмите подходящий, впишите свой или поставьте лучшие сразу кнопкой над таблицей.'
     else:
         text = f'Проверено реплик: {last.get("checked", 0)}. Сомнительных мест не найдено.'
     if last.get('failed'):

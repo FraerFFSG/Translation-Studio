@@ -137,7 +137,7 @@ class NextStepTests(unittest.TestCase):
     def test_options_follow_the_project(self):
         self.assertIn('Загрузите видео',ui.next_steps(None)[0][0])
         names,best=self.names()
-        self.assertTrue(best.startswith('1 ·'));self.assertIn('Сначала попробовать на фрагменте',names)
+        self.assertEqual(best,'Сделать всё сразу');self.assertTrue(any(n.startswith('1 ·') for n in names));self.assertIn('Сначала попробовать на фрагменте',names)
         scene=dict(id=1,start=0.,end=300.,length=300.,segments=[dict(start=0.,end=2.,text='Hi')])
         self.m.data['scenes']=[scene]
         self.assertTrue(self.names()[1].startswith('1 ·'))
@@ -158,11 +158,11 @@ class NextStepTests(unittest.TestCase):
 
     def test_only_the_useful_button_stands_out(self):
         look=lambda:[u['variant'] for u in ui.SceneStudioPlugin.refresh_dashboard('video.mp4')[1:]]
-        self.m.save();self.assertEqual(look(),['primary','secondary'])
+        self.m.save();self.assertEqual(look(),['secondary','secondary','primary'])
         self.m.data['scenes']=[dict(id=1,start=0.,end=9.,length=9.,ru=['a'],ru_done=True,segments=[dict(start=0,end=1,text='x')])]
-        self.m.save();self.assertEqual(look(),['secondary','primary'])
+        self.m.save();self.assertEqual(look(),['secondary','primary','secondary'])
         film=self.folder/'film.mp4';film.touch();self.m.data['assembled']=str(film)
-        self.m.save();self.assertEqual(look(),['secondary','secondary'])
+        self.m.save();self.assertEqual(look(),['secondary']*3)
 
     def test_plan_counts_only_the_missing_work(self):
         self.m.mark('normalize')

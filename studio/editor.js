@@ -103,7 +103,7 @@
     function sift() {
         const word = search.trim().toLowerCase();
         $$(".sl-row", table()).forEach(r => {
-            const fits = !filter || (filter === "!" ? !!$(".sl-note, .sl-advice", r) : r.dataset.voice === filter);
+            const fits = !filter || (filter === "!" ? !!$(".sl-note, .sl-advice", r) : filter === "~" ? !!$(".sl-was", r) : r.dataset.voice === filter);
             r.hidden = !(fits && (!word || ($(".sl-source", r).textContent + " " + $("textarea", r).value).toLowerCase().includes(word)));
         });
         picked();
@@ -201,6 +201,10 @@
             $(".sl-advice", r).remove();
             if (button.matches(".sl-take") && $(".sl-note", r)) $(".sl-note", r).remove();
             return;
+        }
+        if (button.matches(".sl-best") || button.matches(".sl-back")) {
+            button.disabled = true;
+            return change(button.matches(".sl-best") ? {type: "best"} : {type: "back", key: r.dataset.key});
         }
         if (button.matches(".sl-suggest")) {
             const field = box("ss-ask"), go = $("#ss-ask-go") && ($("#ss-ask-go").matches("button") ? $("#ss-ask-go") : $("#ss-ask-go button"));
