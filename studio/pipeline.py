@@ -5,7 +5,6 @@ import math
 import os
 import shutil
 import subprocess
-import sys
 import threading
 import time
 import uuid
@@ -945,9 +944,9 @@ def check_cancelled():
 def run_people_worker(folder, log):
     """Keep model loading/inference outside the UI and allow hard cancellation."""
     check_cancelled()
-    worker = Path(__file__).with_name("people_worker.py")
+    from .worker_runner import command
     process = subprocess.Popen(
-        [sys.executable, "-u", str(worker), str(folder)], cwd=str(WGP_ROOT),
+        command("people_worker.py", folder), cwd=str(WGP_ROOT),
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )

@@ -13,10 +13,9 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
-from plugins.scene_studio.studio import pipeline as p
-from plugins.scene_studio.studio.fast_assets import ROOT,VENDOR,ensure_assets,ensure_native_assets
-from plugins.scene_studio.studio.worker_runner import log
+from . import pipeline as p
+from .fast_assets import ROOT,VENDOR,ensure_assets,ensure_native_assets
+from .worker_runner import log
 
 
 class Engine:
@@ -188,7 +187,7 @@ class Engine:
                      '-s',f'{width}x{height}','-r',str(fps),'-i','pipe:0',*p.ff.video_encoder(20),
                      '-an','-t',str(duration),'-movflags','+faststart',str(staged)]
         writer=subprocess.Popen(command,stdin=subprocess.PIPE,stderr=subprocess.PIPE,stdout=subprocess.DEVNULL,creationflags=p.ff.NO_WINDOW)
-        from plugins.scene_studio.studio.face_tracker import FaceTracker
+        from .face_tracker import FaceTracker
         tracker=FaceTracker(self.bbox)
         pending=[]
         active=[]

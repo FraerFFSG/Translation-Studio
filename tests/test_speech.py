@@ -1,13 +1,11 @@
 """What can be checked of the synthesizer without a video card: choosing samples, checking and repeating lines."""
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 import numpy as np
 import soundfile as sf
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
-from plugins.scene_studio.studio import speech_worker as sw
+from ..studio import speech_worker as sw
 
 
 class Speaker:

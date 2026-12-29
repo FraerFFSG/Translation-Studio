@@ -2,11 +2,9 @@
 import argparse
 import sys
 import time
-from pathlib import Path
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
-from plugins.scene_studio.studio import pipeline as p
-from plugins.scene_studio.studio.acceleration import FasterTranscriber
-from plugins.scene_studio.studio.worker_runner import log
+from . import pipeline as p
+from .acceleration import FasterTranscriber
+from .worker_runner import log
 
 
 def main():
@@ -52,7 +50,7 @@ def main():
                     segment['asr_model']='faster-whisper large-v3 review'
                 m.save()
             if m.data['scenes']:
-                from plugins.scene_studio.studio.voice_worker import split_on_speakers,annotate
+                from .voice_worker import split_on_speakers,annotate
                 for scene in m.data['scenes']:
                     segments=[s for s in m.data['segments'] if scene['start']<=(s['start']+s['end'])/2<scene['end']]
                     if m.data.get('voices'):

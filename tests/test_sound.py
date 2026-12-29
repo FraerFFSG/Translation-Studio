@@ -1,15 +1,13 @@
 """The film sounds like the original with other words, and every player can keep picture and sound together."""
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
 import numpy as np
 import soundfile as sf
-from plugins.scene_studio.studio import background_worker as bw,pipeline as p,soundtrack as st
+from ..studio import background_worker as bw,pipeline as p,soundtrack as st
 
 ff,RATE=p.ff,st.RATE
 

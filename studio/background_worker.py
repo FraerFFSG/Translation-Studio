@@ -106,7 +106,7 @@ def separate(source, folder, duration, done, log):
     import numpy as np
     import soundfile as sf
     import torch
-    from plugins.scene_studio.studio import ffmpeg_tools as ff
+    from . import ffmpeg_tools as ff
     from shared.attention import attention_shared_state
     mix_path, vocal_path = folder/'mix.flac', folder/'vocals.flac'
     done = done if mix_path.is_file() and vocal_path.is_file() else []
@@ -165,8 +165,8 @@ def separate(source, folder, duration, done, log):
 
 
 def main(folder):
-    from plugins.scene_studio.studio import pipeline as p, soundtrack
-    from plugins.scene_studio.studio.worker_runner import log
+    from . import pipeline as p, soundtrack
+    from .worker_runner import log
     m = p.Manifest(folder)
     out = m.folder/'background'
     out.mkdir(exist_ok=True)
@@ -179,9 +179,5 @@ def main(folder):
 
 
 if __name__ == '__main__':
-    root = Path(__file__).resolve().parents[3]
-    sys.path.insert(0, str(root))
-    import os
-    os.chdir(root)
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     main(Path(sys.argv[1]).resolve())

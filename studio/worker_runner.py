@@ -20,10 +20,14 @@ def reason(tail,code):
     return text or f'Модель неожиданно завершилась (код {code}). Повторите шаг: готовое сохранено.'
 
 
+def command(script,*args):
+    return [sys.executable,'-u',str(Path(__file__).with_name('worker_main.py')),script,*map(str,args)]
+
+
 def run(script,folder,log,extra=(),timeout=600):
     from . import pipeline as p
     p.check_cancelled()
-    process=subprocess.Popen([sys.executable,'-u',str(Path(__file__).with_name(script)),str(folder),*map(str,extra)],
+    process=subprocess.Popen(command(script,folder,*extra),
                              cwd=WGP_ROOT,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
                              text=True,encoding='utf-8',errors='replace',creationflags=NO_WINDOW,
                              env={**os.environ,'HF_HUB_DISABLE_XET':'1','PYTHONIOENCODING':'utf-8:replace'})

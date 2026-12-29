@@ -1,12 +1,10 @@
 """The name of a voice decides how it speaks about itself."""
 import json
-import sys
 import unittest
 from pathlib import Path
 import tempfile
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
-from plugins.scene_studio.studio import editor,pipeline as p
-from plugins.scene_studio.studio.grammar import kind_of_name,regender
+from ..studio import editor,pipeline as p
+from ..studio.grammar import kind_of_name,regender
 
 
 class GrammarTests(unittest.TestCase):

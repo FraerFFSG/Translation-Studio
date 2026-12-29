@@ -1,14 +1,12 @@
 """Check actual trim contents, repeated edits and the source passed to analysis."""
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
-from plugins.scene_studio import plugin as ui
-from plugins.scene_studio.studio import pipeline as p
+from .. import plugin as ui
+from ..studio import pipeline as p
 from shared.gradio.gradio_frontend_patch import _asset
 
 

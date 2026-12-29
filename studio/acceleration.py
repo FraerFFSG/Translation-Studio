@@ -25,7 +25,10 @@ def cuda_libraries():
             shutil.copy2(toolkit.parent/'LICENSE',runtime/'LICENSE.CUDA12.txt')
     roots=[runtime] if all((runtime/name).is_file() for name in ('cublas64_12.dll','cublasLt64_12.dll','cudart64_12.dll')) else [runtime,*candidates]
     import torch
-    roots.append(Path(torch.__file__).parent/'lib')
+    packages=Path(torch.__file__).parents[1]
+    roots+=[packages/'torch/lib',packages/'nvidia/cublas/bin',packages/'nvidia/cuda_runtime/bin']
+    if not any((root/'cublas64_12.dll').is_file() for root in roots):
+        raise RuntimeError('Для распознавания речи нужны библиотеки CUDA 12: установите NVIDIA CUDA Toolkit 12 или пакеты nvidia-cublas-cu12 и nvidia-cuda-runtime-cu12.')
     for root in roots:
         if root.is_dir():
             _dll_handles.append(os.add_dll_directory(str(root)))

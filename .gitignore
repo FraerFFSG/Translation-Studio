@@ -1,1 +1,3 @@
 user_settings.json
+vendor/
+__pycache__/

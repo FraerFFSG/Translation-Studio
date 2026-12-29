@@ -1,15 +1,13 @@
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
-from plugins.scene_studio.tests.fake_speech import Speech
-from plugins.scene_studio.studio import pipeline as p
-from plugins.scene_studio.studio.fast_worker import render_cached_scene
-from plugins.scene_studio.studio.voice_worker import split_on_speakers,reference_quality
-from plugins.scene_studio.studio.face_tracker import FaceTracker
-from plugins.scene_studio.studio.acceleration import word_segments
+from .fake_speech import Speech
+from ..studio import pipeline as p
+from ..studio.fast_worker import render_cached_scene
+from ..studio.voice_worker import split_on_speakers,reference_quality
+from ..studio.face_tracker import FaceTracker
+from ..studio.acceleration import word_segments
 
 
 def media(folder,duration=2):

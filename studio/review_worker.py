@@ -1,11 +1,9 @@
 """DeepSeek reads the translation in its own process: «Остановить» ends the request at once. The key never appears in arguments or logs."""
 import argparse
 import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from plugins.scene_studio.studio import pipeline as p, review
-from plugins.scene_studio.studio.worker_runner import log
+from . import pipeline as p, review
+from .worker_runner import log
 
 
 def main():

@@ -7,9 +7,8 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
-from plugins.scene_studio.studio import pipeline as p
-from plugins.scene_studio.studio.models import TranslationResponseError,parse_translation_response,validate_russian_lines
+from ..studio import pipeline as p
+from ..studio.models import TranslationResponseError,parse_translation_response,validate_russian_lines
 
 
 def project(folder,count=5):
@@ -38,7 +37,7 @@ class TranslationTests(unittest.TestCase):
         with self.assertRaises(TranslationResponseError):validate_russian_lines(['Caleb, thank you.'],['Кэleb, спасибо.'])
 
     def test_a_woman_speaks_of_herself_as_a_woman(self):
-        from plugins.scene_studio.studio.acceleration import feminine
+        from ..studio.acceleration import feminine
         for before,after in (('Рад, что ты здесь.','Рада, что ты здесь.'),('если я ещё не упомянул это','если я ещё не упомянула это'),('Я нашёл магазин, я должен был','Я нашла магазин, я должна был'),
                              ('Я испугался','Я испугалась'),('я завёл собаку','я завела собаку'),('Я не смог прийти','Я не смогла прийти'),
                              ('Он сказал, что рад','Он сказал, что рад'),('Я купила это','Я купила это'),('Я думаю, он устал','Я думаю, он устал'),('Радость моя','Радость моя')):
@@ -53,7 +52,7 @@ class TranslationTests(unittest.TestCase):
             validate_russian_lines(["Yay, we're live."],['Отлично, мы в直播.'])
 
     def test_every_sentence_reaches_the_sentence_model(self):
-        from plugins.scene_studio.studio.acceleration import split_sentences,tidy_sentence
+        from ..studio.acceleration import split_sentences,tidy_sentence
         self.assertEqual(split_sentences("What's up, Jay? Happy you guys are here."),["What's up, Jay?",'Happy you guys are here.'])
         self.assertEqual(split_sentences('Mr. Smith is here. Hi!'),['Mr. Smith is here.','Hi!'])
         self.assertEqual(split_sentences('no punctuation'),['no punctuation'])
@@ -162,7 +161,7 @@ class TranslationTests(unittest.TestCase):
             self.assertEqual(p.translation_leftovers(p.Manifest(folder),[1]),0)
 
     def test_worker_error_is_one_readable_sentence(self):
-        from plugins.scene_studio.studio.worker_runner import reason
+        from ..studio.worker_runner import reason
         self.assertEqual(reason(['Traceback (most recent call last):','  File "x.py", line 1, in main','    raise RuntimeError(x)','RuntimeError: Модель не найдена.'],1),'Модель не найдена.')
         self.assertIn('видеопамяти',reason(['torch.OutOfMemoryError: CUDA out of memory. Tried'],1))
         self.assertIn('код 5',reason([],5))
@@ -192,7 +191,7 @@ class TranslationTests(unittest.TestCase):
             self.assertFalse(saved['ru_done'])
 
     def test_cancel_terminates_translation_process(self):
-        from plugins.scene_studio.studio import worker_runner
+        from ..studio import worker_runner
         original=subprocess.Popen
         children=[]
         def launch(*args,**kwargs):

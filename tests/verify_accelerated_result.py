@@ -4,10 +4,9 @@ import json
 import sys
 import time
 from pathlib import Path
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
-from plugins.scene_studio.studio import pipeline as p
-from plugins.scene_studio.studio.acceleration import NLLBTranslator,FasterTranscriber,CKPTS
-from plugins.scene_studio.studio.models import validate_russian_lines
+from ..studio import pipeline as p
+from ..studio.acceleration import NLLBTranslator,FasterTranscriber,CKPTS
+from ..studio.models import validate_russian_lines
 
 
 def main(folder):

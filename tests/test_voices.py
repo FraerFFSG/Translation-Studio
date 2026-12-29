@@ -1,17 +1,15 @@
 """Voice-reference priority, overlap editing and no silent stock-voice fallback."""
 import json
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
 import numpy as np
 import soundfile as sf
-from plugins.scene_studio.studio import pipeline as p
-from plugins.scene_studio.studio.voice_worker import exclusive_turns,annotate,rebuild_samples
-from plugins.scene_studio.studio import editor,speakers
-from plugins.scene_studio import plugin as ui
+from ..studio import pipeline as p
+from ..studio.voice_worker import exclusive_turns,annotate,rebuild_samples
+from ..studio import editor,speakers
+from .. import plugin as ui
 
 
 class VoiceTests(unittest.TestCase):

@@ -5,12 +5,10 @@ import tempfile
 import threading
 import time
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-from plugins.scene_studio import plugin as ui
-from plugins.scene_studio.studio import pipeline as p
+from .. import plugin as ui
+from ..studio import pipeline as p
 
 
 class StabilityTests(unittest.TestCase):

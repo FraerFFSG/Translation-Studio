@@ -6,16 +6,12 @@ Speech recognition then listens to every line, and a line it cannot understand i
 import contextlib
 import json
 import math
-import os
 import re
 import sys
 from pathlib import Path
 
-if __package__ in (None, ''):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-    os.chdir(Path(__file__).resolve().parents[3])
-from plugins.scene_studio.studio import ffmpeg_tools as ff
-from plugins.scene_studio.studio.worker_runner import log
+from . import ffmpeg_tools as ff
+from .worker_runner import log
 
 WEIGHTS = ('omnivoice_bf16.safetensors', 'omnivoice/config.json', 'omnivoice/tokenizer.json', 'omnivoice/tokenizer_config.json', 'omnivoice/chat_template.jinja',
            'omnivoice/audio_tokenizer/config.json', 'omnivoice/audio_tokenizer/preprocessor_config.json', 'omnivoice/audio_tokenizer/audio_tokenizer_bf16.safetensors')
@@ -64,7 +60,7 @@ def whole_phrases(audio, rate, intervals, longest=10):
 
 
 def ensure_weights():
-    from plugins.scene_studio.studio.acceleration import CKPTS, snapshot
+    from .acceleration import CKPTS, snapshot
     if not all((CKPTS/name).is_file() for name in WEIGHTS):
         log('Скачиваю синтезатор речи OmniVoice (1,6 ГБ) — один раз…')
         snapshot('DeepBeepMeep/TTS', CKPTS, list(WEIGHTS), log)
@@ -150,7 +146,7 @@ class Speaker:
 class Listener:
     """The recogniser of step 1 checks what the synthesizer has really said."""
     def __init__(self):
-        from plugins.scene_studio.studio.acceleration import FasterTranscriber
+        from .acceleration import FasterTranscriber
         self.model = FasterTranscriber('medium', lambda _: None).model
 
     def hear(self, audio, rate, language=None):
@@ -166,7 +162,7 @@ def likeness(first, rate, others, others_rate):
     """How much each recording sounds like the first one, by WanGP's voice prints."""
     import numpy as np
     from scipy.signal import resample_poly
-    from plugins.scene_studio.studio import speakers
+    from . import speakers
 
     def slow(sound, r):
         common = math.gcd(r, 16000)

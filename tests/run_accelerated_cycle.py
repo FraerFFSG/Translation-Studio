@@ -7,10 +7,9 @@ import sys
 import time
 import threading
 from pathlib import Path
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
-from plugins.scene_studio.studio import pipeline as p
-from plugins.scene_studio.studio.worker_runner import run
-from plugins.scene_studio.studio.diagnostics import record,CALL_ID
+from ..studio import pipeline as p
+from ..studio.worker_runner import run
+from ..studio.diagnostics import record,CALL_ID
 
 
 def main():

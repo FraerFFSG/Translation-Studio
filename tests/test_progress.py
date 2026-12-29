@@ -1,14 +1,12 @@
 """The progress panel: stages, time estimates learned from real runs, and the options offered next."""
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
-from plugins.scene_studio import plugin as ui
-from plugins.scene_studio.studio import pipeline as p,progress as g
-from plugins.scene_studio.studio.progress import Stage,Tracker
+from .. import plugin as ui
+from ..studio import pipeline as p,progress as g
+from ..studio.progress import Stage,Tracker
 
 
 class Clock:

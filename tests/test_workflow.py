@@ -1,5 +1,4 @@
 """Media/queue regression tests, including audio preservation in the final MP4."""
-import sys
 import subprocess
 import tempfile
 import unittest
@@ -7,12 +6,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-from plugins.scene_studio.tests.fake_speech import Speech
-from plugins.scene_studio import plugin as ui
-from plugins.scene_studio.studio import pipeline as p
+from .fake_speech import Speech
+from .. import plugin as ui
+from ..studio import pipeline as p
 from shared.api_webui import GradioWanGPSession
-from plugins.scene_studio.studio.models import parse_json_object,validate_russian_lines
+from ..studio.models import parse_json_object,validate_russian_lines
 
 
 def sample(folder):

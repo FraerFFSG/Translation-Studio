@@ -1,13 +1,11 @@
 """Unusual, unfinished and broken files: converted to a normal MP4 or refused with a reason."""
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
-from plugins.scene_studio import plugin as ui
-from plugins.scene_studio.studio import media_import as mi,pipeline as p
+from .. import plugin as ui
+from ..studio import media_import as mi,pipeline as p
 
 ff=p.ff
 

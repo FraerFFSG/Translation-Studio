@@ -1,16 +1,14 @@
 """The hang that needed a second click, intermediate files in outputs, batched speech and the single editing table."""
 import json
-import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
-from plugins.scene_studio.tests.fake_speech import Speech
-from plugins.scene_studio import plugin as ui
-from plugins.scene_studio.studio import pipeline as p,progress
+from .fake_speech import Speech
+from .. import plugin as ui
+from ..studio import pipeline as p,progress
 
 
 def tone(path,seconds=1):

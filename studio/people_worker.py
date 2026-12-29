@@ -3,16 +3,14 @@ import sys
 import traceback
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-
 
 def log(message):
     print("SCENE_PROGRESS:" + str(message).replace("\n", " "), flush=True)
 
 
 def main():
-    from plugins.scene_studio.studio import pipeline
-    from plugins.scene_studio.studio.models import VisionLanguage
+    from . import pipeline
+    from .models import VisionLanguage
     manifest = pipeline.Manifest(Path(sys.argv[1]))
     log("Загружаю Qwen для анализа кадров; первый запуск может занять несколько минут…")
     vision = VisionLanguage()

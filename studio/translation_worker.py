@@ -1,19 +1,17 @@
 """Cancellable translation process with durable per-batch checkpoints."""
 import argparse
 import sys
-from pathlib import Path
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
 
-from plugins.scene_studio.studio import pipeline as p
-from plugins.scene_studio.studio.models import VisionLanguage,FastTranslator
-from plugins.scene_studio.studio.worker_runner import log
+from . import pipeline as p
+from .models import VisionLanguage,FastTranslator
+from .worker_runner import log
 
 
 NAMES={'uncensored':'Qwen3.5 без цензуры','nllb':'NLLB','qwen3':'Qwen3','qwen':'Qwen VL','gemma':'Gemma'}
 
 
 def load(kind,language):
-    from plugins.scene_studio.studio import acceleration as a
+    from . import acceleration as a
     if kind=='uncensored':return a.UncensoredTranslator(log)
     if kind=='nllb':return a.NLLBTranslator(language,log)
     if kind=='qwen3':return a.TextTranslator()
@@ -22,7 +20,7 @@ def load(kind,language):
 
 def second(kind):
     """The model that takes over where the chosen one fails."""
-    from plugins.scene_studio.studio.acceleration import UncensoredTranslator
+    from .acceleration import UncensoredTranslator
     if kind=='uncensored':return 'nllb'
     return 'uncensored' if UncensoredTranslator.available() else 'qwen3' if kind=='nllb' else 'nllb'
 

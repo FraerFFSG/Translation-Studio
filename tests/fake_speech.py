@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 from unittest.mock import patch
-from plugins.scene_studio.studio import pipeline as p,worker_runner
+from ..studio import pipeline as p,worker_runner
 
 
 class Speech:

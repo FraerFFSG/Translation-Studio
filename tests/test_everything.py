@@ -1,14 +1,12 @@
 """«Сделать всё сразу»: from a new video to the film, the best variants without the user, and what must never be touched."""
 import json
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
-from plugins.scene_studio.tests.fake_speech import Speech
-from plugins.scene_studio import plugin as ui
-from plugins.scene_studio.studio import editor,pipeline as p,progress,review
+from .fake_speech import Speech
+from .. import plugin as ui
+from ..studio import editor,pipeline as p,progress,review
 
 LINES=[('Work dog?','Рабочая собака?'),('Tablet point of sale.','Таблетка для плавания.'),('No way.','Непонятно.')]
 BETTER={'Таблетка для плавания.':['Касса на планшете.','Планшет вместо кассы.'],'Непонятно.':['Быть не может!']}

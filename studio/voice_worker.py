@@ -1,7 +1,6 @@
 """Extract clean references and editable per-line speaker/overlap annotations."""
 import sys
 from pathlib import Path
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
 
 
 def exclusive_turns(turns,speaker):
@@ -114,7 +113,7 @@ def write_sample(original,sr,spans,target):
 def rebuild_samples(m,log):
     """A voice the user has given other lines must sound like those lines, not like the ones it was first cut from."""
     import soundfile as sf
-    from plugins.scene_studio.studio import editor,pipeline as p,soundtrack,speakers
+    from . import editor,pipeline as p,soundtrack,speakers
     automatic=m.data.get('voices',{})
     lines=[(editor.voice_of(scene,g),g['start'],g['end']) for scene in m.data['scenes'] for g in scene.get('segments',[])]
     used={voice for voice,_,_ in lines}
@@ -147,9 +146,9 @@ def rebuild_samples(m,log):
 def main(folder,count_override=None):
     import numpy as np
     import soundfile as sf
-    from plugins.scene_studio.studio import pipeline as p,soundtrack,speakers
-    from plugins.scene_studio.studio.fast_assets import ensure_native_assets
-    from plugins.scene_studio.studio.worker_runner import log
+    from . import pipeline as p,soundtrack,speakers
+    from .fast_assets import ensure_native_assets
+    from .worker_runner import log
     m=p.Manifest(folder)
     ensure_native_assets('voices',log)
     log('Снимаю отпечаток голоса с каждой реплики…')

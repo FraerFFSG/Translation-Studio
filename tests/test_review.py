@@ -1,7 +1,6 @@
 """Checking the translation: what is asked, what is accepted, what leaves the computer and what the buttons do. No real DeepSeek here."""
 import json
 import os
-import sys
 import tempfile
 import threading
 import unittest
@@ -9,8 +8,7 @@ from http.server import BaseHTTPRequestHandler,HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
-from plugins.scene_studio.studio import editor,pipeline as p,review
+from ..studio import editor,pipeline as p,review
 
 LINES=[('Work dog?','Рабочая собака?'),('Tablet point of sale.','Таблетка для плавания.'),('No way.','Непонятно.')]
 
@@ -59,7 +57,7 @@ class ReviewTests(unittest.TestCase):
 
     def test_buttons_take_edit_and_keep(self):
         self.check(answer((1,'калька',['Рабочий пёс?']),(2,'имя',['Касса <b>на</b> планшете.'])))
-        from plugins.scene_studio import plugin as ui
+        from .. import plugin as ui
         with patch.object(p,'project_dir_for',lambda _:self.m.folder):self.assertIn('варианты перевода: 2',ui.next_steps('v.mp4')[0][0])
         page=editor.render(self.m);self.assertEqual(page.count("class='sl-advice'"),2);self.assertIn('Касса &lt;b&gt;на',page);self.assertIn('Есть варианты',p.editor_rows(self.m)[0][5])
         send=lambda n,**a:editor.apply(self.m,json.dumps(dict(n=n,stamp=editor.stamp(self.m),actions=[dict(seq=n,**a)])))
@@ -101,7 +99,7 @@ class ReviewTests(unittest.TestCase):
         self.assertFalse(any('sk-' in f.read_text(encoding='utf-8') for f in Path(self.tmp.name).glob('*.json')))
 
     def test_nothing_is_sent_without_consent_or_key(self):
-        from plugins.scene_studio import plugin as ui
+        from .. import plugin as ui
         studio=ui.SceneStudioPlugin()
         with patch.object(studio,'_open',lambda _:(self.m.folder,self.m)),patch.object(ui,'run_worker') as run:
             for key,consent,word in (('sk-x',False,'Разрешите'),('',True,'ключ')):

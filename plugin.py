@@ -24,7 +24,7 @@ from .studio.acceleration import UncensoredTranslator
 from .studio.progress import Stage, Tracker, options, panel
 from .studio.diagnostics import record, LOG_PATH, CALL_ID
 
-PlugIn_Name = "Translation Studio 1.5.0"
+PlugIn_Name = "Translation Studio 1.5.1"
 PlugIn_Id = "SceneStudio"
 TABLE_HEADERS = ["Сцена", "Начало", "Конец", "Длит., с", "Язык", "Людей", "Персонажи", "Перевод", "Замена", "Голос", "Озвучка"]
 WHISPER_MODELS = ["medium", "large-v3", "base"]
