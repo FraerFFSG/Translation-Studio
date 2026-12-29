@@ -18,13 +18,13 @@ from shared.utils.process_locks import acquire_GPU_ressources, any_GPU_process_r
 from contextlib import contextmanager, nullcontext
 from shared.utils.generation_state import set_generation_state
 
-from .studio import editor, media_import, pipeline, progress, soundtrack
+from .studio import editor, media_import, pipeline, progress, review, soundtrack
 from .studio.worker_runner import run as run_worker
 from .studio.acceleration import UncensoredTranslator
 from .studio.progress import Stage, Tracker, options, panel
 from .studio.diagnostics import record, LOG_PATH, CALL_ID
 
-PlugIn_Name = "Translation Studio 1.3.1"
+PlugIn_Name = "Translation Studio 1.4.0"
 PlugIn_Id = "SceneStudio"
 TABLE_HEADERS = ["Сцена", "Начало", "Конец", "Длит., с", "Язык", "Людей", "Персонажи", "Перевод", "Замена", "Голос", "Озвучка"]
 WHISPER_MODELS = ["medium", "large-v3", "base"]
@@ -215,7 +215,10 @@ def next_steps(video):
     doubtful = sum(bool(r[5]) for r in rows)
     rushed = sum("Слишком длинно" in r[5] for r in rows)
     plain, synced = seconds_left(plan_dub(manifest, ids)), seconds_left(plan_dub(manifest, ids, True))
-    film = manifest.data.get("assembled")
+    film, open_questions = manifest.data.get("assembled"), review.undecided(manifest)
+    if open_questions:
+        return [(f"Разберите варианты перевода: {open_questions}", "Они под репликами; фильтр «Только отмеченные для проверки» покажет только нужные. Выберите вариант, впишите свой или оставьте как есть.", None, True),
+                ("2 · Озвучить и собрать видео", "Можно и сейчас: неразобранные реплики прозвучат со старым переводом. Запишутся только изменённые.", plain, False)]
     if film and Path(film).is_file():
         steps = [("Посмотрите фильм", "Он в окне результата вверху страницы и в папке outputs.", None, not rushed)]
         if rushed:
@@ -227,6 +230,8 @@ def next_steps(video):
     again = any(s.get("speech_lines") for s in scenes)
     check = f"Отмечено мест: {doubtful}, они выделены оранжевым под переводом; фильтр над таблицей покажет только их." if doubtful else "Поправьте неточности прямо в ячейках, правки сохраняются сами."
     steps = [] if again else [("Проверьте перевод в таблице", check, None, True)]
+    if not again and not manifest.data.get("reviewed"):
+        steps.append(("Проверить перевод нейросетью", "DeepSeek найдёт реплики, где теряется смысл или шутка, и предложит варианты. Раздел «Проверка перевода» под таблицей.", None, False))
     steps.append(("2 · Озвучить и собрать видео", "Заново запишутся только изменённые реплики." if again else "Русская речь голосами из видео, затем сборка фильма.", plain, again))
     steps.append(("То же с синхронизацией губ", "Включите «Синхронизировать губы» перед шагом 2.", synced, False))
     if not again:
@@ -337,6 +342,18 @@ class SceneStudioPlugin(WAN2GPPlugin):
         lines = gr.HTML(editor.render(), elem_id='ss-lines', padding=False)
         edits = gr.Textbox('', elem_id='ss-edits', elem_classes='ss-hidden', container=False, show_label=False)
         answer = gr.Textbox('', elem_id='ss-answer', elem_classes='ss-hidden', container=False, show_label=False)
+
+        asked = gr.Textbox('', elem_id='ss-ask', elem_classes='ss-hidden', container=False, show_label=False)
+        suggest_btn = gr.Button('Варианты перевода', elem_id='ss-ask-go', elem_classes='ss-hidden')
+        with gr.Accordion('Проверка перевода', open=False) as review_box:
+            gr.Markdown('DeepSeek прочитает перевод и отметит реплики, где под вопросом смысл, время, род или шутка. Под каждой появятся варианты: нажмите подходящий, поправьте его или оставьте как есть. '
+                        'Чтобы получить варианты только для некоторых реплик, отметьте их в таблице слева и нажмите там «Варианты перевода».\n\n'
+                        '**Что уходит в интернет:** название видео, реплики, имена персонажей и перевод. Видео и звук остаются на компьютере. Услуга платная, по вашему ключу; для ролика на 10 минут это обычно до нескольких центов.')
+            consent = gr.Checkbox(value=False, label='Разрешаю отправить текст этого видео в DeepSeek')
+            review_btn = gr.Button('Проверить весь перевод')
+            with gr.Row():
+                review_key = gr.Textbox('', type='password', label='Ключ DeepSeek', placeholder='sk-…', info=self.key_state(), scale=4)
+                save_key_btn = gr.Button('Сохранить ключ', scale=1)
 
         with gr.Accordion('Свой образец голоса и произношение', open=False):
             with gr.Row():
@@ -506,6 +523,12 @@ class SceneStudioPlugin(WAN2GPPlugin):
         prepare_btn.click(fn=lambda: False, outputs=[redo_all], show_progress='hidden', queue=False)  # it applies to one run
         button_event(dub_btn, "Озвучка", self.run_dub, [video, selected, edits, state, speaker_count, lipsync_on, lipsync_engine, lipsync_face, resolution, lipsync_steps, original_voice], outputs, 2)
         button_event(find_voices_btn, 'Поиск голосов', self.run_find_voices, [video,speaker_count,state], outputs, 2)
+        save_key_btn.click(fn=self.save_review_key, inputs=review_key, outputs=review_key, queue=False, show_progress='hidden', api_name=False)
+        video.change(fn=lambda: False, outputs=consent, queue=False)  # the consent is for one video
+        nobody = gr.State('')
+        button_event(review_btn, 'Проверка перевода', self.run_review, [video, nobody, consent], outputs, 2)
+        suggest_btn.click(fn=lambda allowed: gr.update() if allowed and review.load_key() else gr.update(open=True), inputs=consent, outputs=review_box, queue=False)
+        button_event(suggest_btn, 'Варианты перевода', self.run_review, [video, asked, consent], outputs, 2)
         button_event(voice_assign_btn, "Образец голоса", self.run_assign_voice, [video, selected, voice], [status, table], 0)
         button_event(preview_lipsync_btn, 'Проба губ', self.run_preview_lipsync, [video,state,lipsync_face], [*outputs,preview_video], 2)
         button_event(analyze_btn, "Персонажи", self.run_analyze, [video, state], outputs, 2)
@@ -996,6 +1019,33 @@ class SceneStudioPlugin(WAN2GPPlugin):
                 pipeline.stage_original_voices(manifest, log, voice_count(count), again=True)
         yield from self._task(folder, 'Голоса', [Stage('voices', float(manifest.data['probe']['duration']))], work,
                               lambda: f'Голосов в видео: {editor.summary(pipeline.Manifest(folder))}. Просмотрите персонажей над таблицей и поправьте, где нужно.')
+
+    @staticmethod
+    def key_state():
+        return 'Ключ сохранён. Новый заменит его, пустое поле удалит.' if review.load_key() else 'Создаётся на platform.deepseek.com. Хранится в диспетчере учётных данных Windows, не в настройках WanGP.'
+
+    def save_review_key(self, value):
+        try:
+            gr.Info(review.save_key(value))
+        except review.ReviewError as exc:
+            gr.Warning(str(exc))
+        return gr.update(value='', info=self.key_state())
+
+    def run_review(self, video, keys, consent):
+        folder, manifest = self._open(video)
+        lines = [line for line in review.lines_of(manifest) if line['ru']]
+        if not lines:
+            raise gr.Error('Перевода ещё нет. Сначала выполните шаг 1.')
+        if not review.load_key():
+            raise gr.Error('Введите ключ DeepSeek в разделе «Проверка перевода» под таблицей.')
+        if not consent:
+            raise gr.Error('Разрешите отправить текст этого видео: галочка в разделе «Проверка перевода» под таблицей.')
+        keys = [key for key in str(keys or '').split(',') if key]
+
+        def work(log):
+            log.stage('advice')
+            run_worker('review_worker.py', folder, log, extra=['--title', Path(manifest.data.get('source') or video).stem, '--keys', ','.join(keys)], timeout=1500)
+        yield from self._task(folder, 'Проверка перевода', [Stage('advice', len(keys) or len(lines))], work, lambda: review.summary(pipeline.Manifest(folder)))
 
     def run_preview_lipsync(self, video, state, face):
         folder, manifest = self._open(video)

@@ -1176,8 +1176,12 @@ def line_key(label):
     return f'{int(scene_id)}:{int(index)}'
 
 
-def line_note(scene, segment):
+def line_note(scene, segment, text='', kind=''):
+    """What to check in a line. kind: м or ж, who speaks it."""
+    from .review import quick
     notes = []
+    if segment.get('review_ok') != str(text or '').strip() and (doubt := quick(segment['text'], text, kind)):
+        notes.append(doubt)
     entry = scene.get('speech_lines', {}).get(f'{segment["start"]:.3f}:{segment["end"]:.3f}', {})
     if entry.get('tempo', 1) > 1.5 and scene.get('dub_audio'):
         notes.append('Слишком длинно: сократите перевод')
@@ -1198,14 +1202,20 @@ def line_voice(manifest, scene, segment, voices=None):
 
 def editor_rows(manifest):
     """One table for everything about a line: time, voice, original, translation and what to check."""
+    from . import review
+    from .grammar import kind_of_name
     voices = available_voices(manifest)
     rows = []
     for scene in manifest.data['scenes']:
         texts = scene.get('ru') or []
         for i, seg in enumerate(scene.get('segments', [])):
             minutes, seconds = divmod(seg['start'], 60)
+            text = texts[i] if i < len(texts) else ''
+            voice = voices.get(seg.get('voice_override') or (f'MANUAL_S{scene["id"]:02d}' if scene.get('voice_sample') else seg.get('speaker')), {})
+            note = line_note(scene, seg, text, kind_of_name(voice.get('name', '')) or voice.get('kind', ''))
             rows.append([line_label(scene['id'], i+1), f"{int(minutes):02d}:{seconds:04.1f} · {seg['end']-seg['start']:.1f} с",
-                         line_voice(manifest, scene, seg, voices), seg['text'], texts[i] if i < len(texts) else '', line_note(scene, seg)])
+                         line_voice(manifest, scene, seg, voices), seg['text'], text,
+                         '; '.join(filter(None, [note, 'Есть варианты перевода' if review.current(seg, text) else '']))])
     return rows
 
 

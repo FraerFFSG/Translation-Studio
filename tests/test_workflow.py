@@ -125,7 +125,7 @@ class WorkflowTests(unittest.TestCase):
             app.state = ui.gr.State({})
             app.create_ui(api)
         tasks = [f for f in blocks.fns.values() if getattr(f.fn,'__name__','')=='wrapped']
-        self.assertEqual(len(tasks),9)
+        self.assertEqual(len(tasks),11)
         self.assertFalse(any(api._callback_uses_api_session(f.fn) for f in tasks))
         self.assertTrue(all(f.concurrency_limit is None for f in tasks))
 

@@ -103,7 +103,7 @@
     function sift() {
         const word = search.trim().toLowerCase();
         $$(".sl-row", table()).forEach(r => {
-            const fits = !filter || (filter === "!" ? !!$(".sl-note", r) : r.dataset.voice === filter);
+            const fits = !filter || (filter === "!" ? !!$(".sl-note, .sl-advice", r) : r.dataset.voice === filter);
             r.hidden = !(fits && (!word || ($(".sl-source", r).textContent + " " + $("textarea", r).value).toLowerCase().includes(word)));
         });
         picked();
@@ -194,6 +194,23 @@
             return;
         }
         if (button.matches(".sl-unpick")) { $$(".sl-pick", table()).forEach(c => { c.checked = false; }); picked(); return; }
+        if (button.matches(".sl-take") || button.matches(".sl-keep")) {
+            const key = r.dataset.key;
+            if (button.matches(".sl-take")) { const action = {type: "text", key, text: button.textContent}; show(action); change(action); }
+            else change({type: "keep", key});
+            $(".sl-advice", r).remove();
+            if (button.matches(".sl-take") && $(".sl-note", r)) $(".sl-note", r).remove();
+            return;
+        }
+        if (button.matches(".sl-suggest")) {
+            const field = box("ss-ask"), go = $("#ss-ask-go") && ($("#ss-ask-go").matches("button") ? $("#ss-ask-go") : $("#ss-ask-go button"));
+            if (!field || !go) return;
+            if (waiting.length) return state("Сначала сохраню правки. Нажмите ещё раз через секунду.");
+            Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value").set.call(field, picked().map(x => x.dataset.key).join(","));
+            field.dispatchEvent(new Event("input", {bubbles: true}));
+            setTimeout(() => go.click(), 250);
+            return;
+        }
         if (button.matches(".sl-again")) {
             const take = Number(r.dataset.take) + 1;
             button.disabled = true; button.textContent = "Будет новый дубль";

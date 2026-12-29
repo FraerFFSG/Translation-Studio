@@ -5,7 +5,7 @@ from html import escape
 from pathlib import Path
 from urllib.parse import quote
 
-from . import grammar
+from . import grammar, review
 from . import pipeline as p
 from .diagnostics import record
 
@@ -67,7 +67,7 @@ def render(manifest=None):
     out.append("<div class='sl-bar'><span class='sl-tools'><select class='sl-filter' title='Какие реплики показать'><option value=''>Все реплики</option><option value='!'>Только отмеченные для проверки</option>"
                + ''.join(f"<option value='{escape(k)}'>{escape(v['name'])}</option>" for k, v in voices.items())
                + "</select><input class='sl-search' type='search' placeholder='Найти слово'></span>"
-               "<span class='sl-picked' hidden><b></b> → назначить: <span class='sl-assign'></span><button type='button' class='sl-unpick'>Снять отметки</button></span><span class='sl-state'></span></div>")
+               "<span class='sl-picked' hidden><b></b> → назначить: <span class='sl-assign'></span><button type='button' class='sl-suggest' title='DeepSeek предложит по три варианта для отмеченных реплик'>Варианты перевода</button><button type='button' class='sl-unpick'>Снять отметки</button></span><span class='sl-state'></span></div>")
 
     out.append("<div class='sl-rows'>")
     for scene in manifest.data['scenes']:
@@ -75,13 +75,15 @@ def render(manifest=None):
         for i, segment in enumerate(scene.get('segments', [])):
             key, who = f'{scene["id"]}:{i+1}', voice_of(scene, segment)
             minutes, seconds = divmod(segment['start'], 60)
-            note = p.line_note(scene, segment)
             entry = scene.get('speech_lines', {}).get(f'{segment["start"]:.3f}:{segment["end"]:.3f}', {})
             spoken = media_url(entry.get('fitted')) if scene.get('dub_audio') else ''
             options = ''.join(f"<option value='{escape(k)}'{' selected' if k == who else ''}>{escape(v['name'])}</option>" for k, v in voices.items())
             choice = (''.join(f"<button type='button' class='sl-who{' on' if k == who else ''}' data-voice='{escape(k)}' style='--who:{color[k]}'>{escape(v['name'])}</button>" for k, v in voices.items())
                       if len(voices) <= BUTTONS else f"<select class='sl-whose'><option value=''{'' if who else ' selected'} disabled>— кто? —</option>{options}</select>")
             text = str(texts[i] or '') if i < len(texts) else ''
+            voice = voices.get(who, {})
+            note = p.line_note(scene, segment, text, grammar.kind_of_name(voice.get('name', '')) or voice.get('kind', ''))
+            advice = review.current(segment, text)
             out.append(
                 f"<div class='sl-row' data-key='{key}' data-voice='{escape(who)}' data-start='{segment['start']}' data-end='{segment['end']}' data-take='{int(segment.get('tts_revision', 0))}' style='--who:{color.get(who, 'transparent')}'>"
                 f"<input type='checkbox' class='sl-pick' title='Отметить. С Shift отметится весь промежуток'>"
@@ -90,6 +92,9 @@ def render(manifest=None):
                 f"<div class='sl-source'>{escape(segment['text'])}</div>"
                 f"<div class='sl-target'><textarea rows='1' placeholder='Без перевода реплика не озвучится'>{escape(text)}</textarea>"
                 + (f"<div class='sl-note'>{escape(note)}</div>" if note else '')
+                + (f"<div class='sl-advice'><div><b>{escape(review.KINDS.get(advice['kind'], ''))}.</b> {escape(advice['why'])}</div>"
+                   + ''.join(f"<button type='button' class='sl-take' title='Поставить этот вариант; потом его можно поправить'>{escape(option)}</button>" for option in advice['options'])
+                   + "<button type='button' class='sl-keep'>Оставить как есть</button></div>" if advice else '')
                 + (f"<div class='sl-dub'><button type='button' class='sl-play' data-audio='{escape(spoken)}'>▶ по-русски</button><button type='button' class='sl-again' title='Шаг 2 произнесёт эту реплику заново'>Новый дубль</button></div>" if spoken else '')
                 + '</div></div>')
     out.append('</div></div>')
@@ -209,6 +214,11 @@ def apply(manifest, payload):
             add_person(manifest, action['voice'], str(action.get('name') or '').strip()[:40] or 'Новый персонаж')
             answer['redraw'] = True
             words = 'Персонаж добавлен. Отметьте его реплики: голос для озвучки возьмётся из них.'
+        elif kind == 'keep':
+            scene, segment = p.find_line(manifest, action['key'])
+            segment.pop('review', None)
+            segment['review_ok'] = str((scene.get('ru') or [])[int(str(action['key']).split(':')[1])-1] or '').strip()
+            words = 'Реплика оставлена как есть.'
         elif kind == 'take':
             scene, segment = p.find_line(manifest, action['key'])
             if int(segment.get('tts_revision', 0)) < int(action['take']):
@@ -240,7 +250,7 @@ CSS = """
 .sl-person small { opacity:.75; white-space:nowrap; } .sl-person .sl-hint { grid-column:1/-1; padding-left:6px; } .sl-person .sl-hint:empty { display:none; }
 .sl .sl-name { width:100%; padding:3px 6px; font-weight:600; border:1px solid transparent; border-radius:5px; background:transparent; }
 .sl .sl-name:hover, .sl .sl-name:focus { border-color:var(--line); background:var(--input-background-fill); }
-.sl .sl-add, .sl .sl-unpick, .sl .sl-again { padding:4px 12px!important; white-space:nowrap; border:1px dashed var(--line); border-radius:8px; background:transparent; cursor:pointer; }
+.sl .sl-add, .sl .sl-unpick, .sl .sl-suggest, .sl .sl-again { padding:4px 12px!important; white-space:nowrap; border:1px dashed var(--line); border-radius:8px; background:transparent; cursor:pointer; }
 .sl-bar { position:sticky; top:0; z-index:5; display:flex; flex-wrap:wrap; gap:8px 14px; align-items:center; min-height:46px; padding:6px 8px; border:1px solid var(--line); border-radius:8px 8px 0 0; background:var(--background-fill-secondary,var(--block-background-fill)); }
 .sl-tools { display:flex; gap:8px; } .sl .sl-filter, .sl .sl-search, .sl .sl-whose { padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:var(--input-background-fill); }
 .sl-picked[hidden] { display:none; } .sl-picked { display:flex; flex-wrap:wrap; gap:6px; align-items:center; } .sl-assign { display:inline-flex; flex-wrap:wrap; gap:5px; }
@@ -258,6 +268,9 @@ CSS = """
 .sl-source { padding-top:4px; overflow-wrap:anywhere; user-select:text; }
 .sl .sl-target textarea { display:block; width:100%; min-height:33px; padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:var(--input-background-fill); resize:none; overflow:hidden; field-sizing:content; }
 .sl .sl-target textarea:focus { outline:2px solid var(--color-accent,#4a9eff); outline-offset:-1px; }
-.sl .sl-note { margin-top:3px; font-size:.88em; color:#c98a1b!important; } .sl-dub { display:flex; gap:6px; margin-top:4px; font-size:.88em; } 
+.sl .sl-note { margin-top:3px; font-size:.88em; color:#c98a1b!important; } .sl .sl-advice { margin-top:5px; padding:7px 9px; display:flex; flex-direction:column; gap:5px; align-items:flex-start; border-left:3px solid #c98a1b; border-radius:0 6px 6px 0; background:color-mix(in srgb,#c98a1b 10%,transparent); font-size:.94em; }
+.sl .sl-take { padding:4px 10px; text-align:left; white-space:normal; border:1px solid var(--line); border-radius:8px; background:var(--input-background-fill); cursor:pointer; } .sl .sl-take:hover { border-color:var(--color-accent,#4a9eff); }
+.sl .sl-keep { padding:2px 4px; border:0; background:transparent; opacity:.75; text-decoration:underline; cursor:pointer; } .sl .sl-keep:hover { opacity:1; }
+.sl-dub { display:flex; gap:6px; margin-top:4px; font-size:.88em; } 
 @media (max-width:900px) { .sl-row { grid-template-columns:20px 92px 1fr; } .sl-source, .sl-target { grid-column:2/-1; } }
 """
